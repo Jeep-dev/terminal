@@ -1,0 +1,43 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.jeep.agyterminal'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.jeep.agyterminal'
+        minSdk 26
+        targetSdk 28
+        versionCode 1
+        versionName '1.0.0'
+    }
+    signingConfigs {
+        release {
+            storeFile file(System.getenv('AGY_KEYSTORE_FILE') ?: 'missing.jks')
+            storePassword System.getenv('AGY_KEYSTORE_PASSWORD') ?: ''
+            keyAlias 'antigravity'
+            keyPassword System.getenv('AGY_KEY_PASSWORD') ?: ''
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+    }
+    lint {
+        checkReleaseBuilds false
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'com.github.termux.termux-app:terminal-view:v0.118.3'
+
+    testImplementation 'junit:junit:4.13.2'
+}
