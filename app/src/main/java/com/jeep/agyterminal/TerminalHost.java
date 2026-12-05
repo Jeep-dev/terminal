@@ -41,7 +41,6 @@ final class TerminalHost extends FrameLayout {
     private static final int MAX_ALT_STEP_LINES = 24;
     private static final int MAX_TAP_CURSOR_STEPS = 512;
     private static final int MAX_ALT_TAP_STEPS = 120;
-    private static final float MOUSE_WHEEL_LINE_SCALE = 2.5f;
     private static final long SCROLLBAR_HOLD_MS = 900L;
     private static final long SCROLLBAR_FADE_MS = 260L;
 
@@ -400,7 +399,9 @@ final class TerminalHost extends FrameLayout {
             touching = false;
             multiTouch = false;
             ignoreUntilUp = false;
-            altScrollRemainder = 0f;
+            if (!altFlinging) {
+                altScrollRemainder = 0f;
+            }
             if (!flinging && lastDragDown && scrollY >= -lineSpacing() * 0.5f) {
                 followBottom = true;
                 setScrollYPx(0f, false);
@@ -994,7 +995,7 @@ final class TerminalHost extends FrameLayout {
         TerminalEmulator em = view.mEmulator;
         if (em == null) return;
         boolean mouseMode = em.isMouseTrackingActive();
-        float stepPx = mouseMode ? (lineSpacing() * MOUSE_WHEEL_LINE_SCALE) : (float) lineSpacing();
+        float stepPx = (float) lineSpacing();
         altScrollRemainder += distanceY;
         int steps = (int) (altScrollRemainder / stepPx);
         if (steps == 0) return;
