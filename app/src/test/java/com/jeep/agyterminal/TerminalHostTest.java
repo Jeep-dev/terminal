@@ -170,4 +170,23 @@ public class TerminalHostTest {
         TerminalRow[] shortPrev = snapshot(shortBuf, rows, cols);
         assertNull(TerminalHost.detectScrollShift(shortPrev, shortBuf, rows, cols, 1));
     }
+
+    @Test
+    public void detectScrollShiftKeepsRegionBotStableAcrossVimAtAtAtWrap() {
+        int rows = 20, cols = 40;
+        TerminalBuffer before = makeVimScreen(rows, cols, 10, null, "10,1   1%");
+        // Simulate Vim showing '@@@' on bottom editor row 18 before scrolling
+        before.allocateFullLineIfNecessary(before.externalToInternalRow(18)).clear(TerminalHost.DEFAULT_STYLE);
+        writeText(before, 18, 0, "@@@");
+        TerminalRow[] prev = snapshot(before, rows, cols);
+
+        // After scrolling down 1 row, row 17 gets expanded wrapped text (doesn't match prev[18]='@@@')
+        // and row 18 gets next line; regionBot must STILL stay 19 (never shrink to 18!).
+        TerminalBuffer after = makeVimScreen(rows, cols, 11, null, "11,1   1%");
+        TerminalHost.AltScrollMatch m = TerminalHost.detectScrollShift(prev, after, rows, cols, 1);
+        assertNotNull(m);
+        assertEquals(1, m.shift);
+        assertEquals(0, m.regionTop);
+        assertEquals(19, m.regionBot);
+    }
 }

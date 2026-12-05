@@ -105,8 +105,12 @@ final class TerminalHost extends FrameLayout {
     // 120Hz sub-pixel smooth scroll state for alternate-buffer / mouse-tracking apps (pure RAM, zero Vim patches).
     private float altShiftY;
     private float altSettleStartY;
+    private float altSettleTargetY;
+    private int altSettleFinishSteps;
     private long altSettleStartMs;
     private int altInFlightSteps;
+    private int altLastSentSteps;
+    private int altRowsPerClick = 1;
     private long altInFlightSentAt;
     private int altLastDir; // +1 = scrolling down into file, -1 = scrolling up
     private boolean altHitTop;
@@ -245,9 +249,22 @@ final class TerminalHost extends FrameLayout {
             long elapsed = SystemClock.uptimeMillis() - altSettleStartMs;
             float t = Math.min(1f, elapsed / (float) ALT_SETTLE_DURATION_MS);
             float eased = settleInterpolator.getInterpolation(t);
-            altShiftY = altSettleStartY * (1f - eased);
-            if (t >= 1f || Math.abs(altShiftY) < 0.35f) {
+            altShiftY = altSettleStartY + (altSettleTargetY - altSettleStartY) * eased;
+            if (t >= 1f || Math.abs(altSettleTargetY - altShiftY) < 0.35f) {
                 altSettling = false;
+                int finishSteps = altSettleFinishSteps;
+                altSettleFinishSteps = 0;
+                if (finishSteps != 0) {
+                    // Screen is now aligned 1:1 on the target integer row via overflow buffer;
+                    // send the exact step so live Vim catches up with zero visible jump.
+                    altShiftY = altSettleTargetY;
+                    sendAltScrollSteps(finishSteps);
+                    altInFlightSteps += finishSteps;
+                    altLastSentSteps = finishSteps;
+                    altInFlightSentAt = SystemClock.uptimeMillis();
+                    invalidate();
+                    return;
+                }
                 altShiftY = 0f;
                 clearAltOverflow();
                 invalidate();
@@ -547,6 +564,7 @@ final class TerminalHost extends FrameLayout {
 
     private void cancelAltSettle() {
         altSettling = false;
+        altSettleFinishSteps = 0;
         removeCallbacks(altSettleTick);
     }
 
@@ -554,6 +572,7 @@ final class TerminalHost extends FrameLayout {
         altTopCount = 0;
         altBotCount = 0;
         altInFlightSteps = 0;
+        altLastSentSteps = 0;
     }
 
     private void resetAltSmoothState() {
@@ -561,6 +580,7 @@ final class TerminalHost extends FrameLayout {
         cancelAltSettle();
         altShiftY = 0f;
         altLastDir = 0;
+        altRowsPerClick = 1;
         altHitTop = false;
         altHitBottom = false;
         altRegionValid = false;
@@ -577,9 +597,12 @@ final class TerminalHost extends FrameLayout {
             return;
         }
         int linePx = lineSpacing();
-        int rewindRows = Math.round(altShiftY / (float) linePx);
-        if (rewindRows != 0) {
-            sendAltScrollSteps(-rewindRows);
+        float drawShift = currentAltDrawShiftY();
+        if (altRowsPerClick == 1) {
+            int rewindRows = Math.round(drawShift / (float) linePx);
+            if (rewindRows != 0) {
+                sendAltScrollSteps(-rewindRows);
+            }
         }
         altShiftY = 0f;
         clearAltOverflow();
@@ -587,27 +610,33 @@ final class TerminalHost extends FrameLayout {
     }
 
     /**
-     * Settles any fractional / lookahead sub-row offset cleanly onto the nearest integer row when
-     * the user stops dragging or a fling ends, so at rest the screen always matches live Vim 1:1.
+     * Smoothly and monotonically settles any sub-row offset onto the nearest integer row when the
+     * user releases or a fling finishes. Never rewinds mid-animation (zero bounce); if snapping to
+     * an adjacent overflow row, sends the finishing step only after the ease reaches that row.
      */
     private void startAltSettle() {
-        if (Math.abs(altShiftY) < 0.5f) {
+        float drawShift = currentAltDrawShiftY();
+        if (Math.abs(drawShift) < 0.5f) {
             altShiftY = 0f;
             clearAltOverflow();
             invalidate();
             return;
         }
         int linePx = lineSpacing();
-        float drawShift = currentAltDrawShiftY();
-        int rewindRows = Math.round(drawShift / (float) linePx);
-        if (rewindRows != 0) {
-            // Rewind lookahead rows so the viewport stops on the exact row the user released on.
-            sendAltScrollSteps(-rewindRows);
-            altInFlightSteps -= rewindRows;
-            altInFlightSentAt = SystemClock.uptimeMillis();
+        int targetRows = 0;
+        if (altRowsPerClick == 1) {
+            int nearest = Math.round(drawShift / (float) linePx);
+            // Only snap to an adjacent overflow row if we actually have that row buffered.
+            if (nearest > 0 && nearest <= altTopCount) {
+                targetRows = nearest;
+            } else if (nearest < 0 && -nearest <= altBotCount) {
+                targetRows = nearest;
+            }
         }
         altShiftY = drawShift;
-        altSettleStartY = altShiftY;
+        altSettleStartY = drawShift;
+        altSettleTargetY = targetRows * (float) linePx;
+        altSettleFinishSteps = -targetRows;
         altSettleStartMs = SystemClock.uptimeMillis();
         altSettling = true;
         removeCallbacks(altSettleTick);
@@ -652,22 +681,26 @@ final class TerminalHost extends FrameLayout {
             if (altInFlightSteps > 0) altHitBottom = true;
             else altHitTop = true;
             altInFlightSteps = 0;
+            altLastSentSteps = 0;
             clampAltShiftY();
         }
-        float predicted = altShiftY + altInFlightSteps * (float) linePx;
-        // Keep 1.5 rows of lookahead in the active scroll direction so Vim's ~1ms reply always
-        // arrives well before sub-pixel shift hits the edge of the buffered rows.
-        if (predicted < linePx && (altLastDir > 0 || predicted < -0.5f) && !altHitBottom) {
-            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES,
-                    (int) Math.ceil((1.5f * linePx - predicted) / (double) linePx)));
-            sendAltScrollSteps(steps);
-            altInFlightSteps += steps;
+        int rpc = Math.max(1, altRowsPerClick);
+        float predicted = altShiftY + altInFlightSteps * rpc * (float) linePx;
+        // Zero-overshoot just-in-time pre-advance: send the exact minimum clicks needed whenever
+        // predicted shift crosses 0 so live Vim is at most 1 click ahead of the finger.
+        if (predicted < -0.5f && !altHitBottom) {
+            int needRows = (int) Math.ceil(-predicted / (double) linePx);
+            int clicks = Math.max(1, Math.min(MAX_ALT_STEP_LINES, (needRows + rpc - 1) / rpc));
+            sendAltScrollSteps(clicks);
+            altInFlightSteps += clicks;
+            altLastSentSteps = clicks;
             altInFlightSentAt = now;
-        } else if (predicted > -linePx && (altLastDir < 0 || predicted > 0.5f) && !altHitTop) {
-            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES,
-                    (int) Math.ceil((predicted + 1.5f * linePx) / (double) linePx)));
-            sendAltScrollSteps(-steps);
-            altInFlightSteps -= steps;
+        } else if (predicted > 0.5f && !altHitTop) {
+            int needRows = (int) Math.ceil(predicted / (double) linePx);
+            int clicks = Math.max(1, Math.min(MAX_ALT_STEP_LINES, (needRows + rpc - 1) / rpc));
+            sendAltScrollSteps(-clicks);
+            altInFlightSteps -= clicks;
+            altLastSentSteps = -clicks;
             altInFlightSentAt = now;
         }
     }
@@ -909,10 +942,21 @@ final class TerminalHost extends FrameLayout {
                 regionTop = 0;
             }
             regionBot = Math.min(rows, bestBot + bestK + 1);
+            // Never shrink regionBot across changed editor rows (e.g. Vim's bottom '@@@' line
+            // expanding into wrapped text when scrolled up); only keep true bottom status/cmdline pinned.
+            while (regionBot < rows - 1 && !rowsEqual(curRows[regionBot], prev[regionBot], cols)) {
+                regionBot++;
+            }
         } else {
             int s = -bestK;
             regionTop = Math.max(0, bestTop - s);
+            while (regionTop > 0 && !rowsEqual(curRows[regionTop - 1], prev[regionTop - 1], cols)) {
+                regionTop--;
+            }
             regionBot = Math.min(rows, bestBot + 1);
+            while (regionBot < rows - 1 && !rowsEqual(curRows[regionBot], prev[regionBot], cols)) {
+                regionBot++;
+            }
         }
         if (regionBot - regionTop < 4) return null;
         return new AltScrollMatch(bestK, regionTop, regionBot);
@@ -1338,14 +1382,15 @@ final class TerminalHost extends FrameLayout {
         if (match != null && match.shift != 0) {
             int k = match.shift;
             int linePx = lineSpacing();
-            if (!altRegionValid || altRegionTop != match.regionTop || altRegionBot != match.regionBot) {
-                // Viewport region changed (e.g. tabline/statusline appeared): refresh region cleanly.
-                if (altRegionValid) {
-                    clearAltOverflow();
-                }
+            if (!altRegionValid) {
                 altRegionTop = match.regionTop;
                 altRegionBot = match.regionBot;
                 altRegionValid = true;
+            } else {
+                // Stabilize viewport bounds across wrapped-line / '@@@' fluctuations: never wipe
+                // overflow caches mid-scroll when a single edge row changes appearance.
+                if (match.regionTop < altRegionTop) altRegionTop = match.regionTop;
+                if (match.regionBot > altRegionBot) altRegionBot = match.regionBot;
             }
             if (k > 0) {
                 altHitBottom = false;
@@ -1362,33 +1407,37 @@ final class TerminalHost extends FrameLayout {
                 popTopOverflow(s);
             }
             altShiftY += k * (float) linePx;
-            if (altSettling) {
-                altSettleStartY = altShiftY;
-                altSettleStartMs = SystemClock.uptimeMillis();
-            }
             if (view.isSelectingText()) {
                 shiftSelectionRowsBy(-k);
             }
-            if ((altInFlightSteps > 0 && k > 0) || (altInFlightSteps < 0 && k < 0)) {
-                if (Math.abs(k) >= Math.abs(altInFlightSteps)) {
-                    altInFlightSteps = 0;
-                } else {
-                    altInFlightSteps -= k;
-                }
-            } else if (altInFlightSteps != 0) {
-                altInFlightSteps -= k;
+            if (Math.abs(altLastSentSteps) == 1 && Integer.signum(altLastSentSteps) == Integer.signum(k)) {
+                altRowsPerClick = Math.max(1, Math.min(8, Math.abs(k)));
+            }
+            int rpc = Math.max(1, altRowsPerClick);
+            int consumedClicks = (Math.abs(k) + rpc - 1) / rpc;
+            if (altInFlightSteps > 0 && k > 0) {
+                altInFlightSteps = Math.max(0, altInFlightSteps - consumedClicks);
+            } else if (altInFlightSteps < 0 && k < 0) {
+                altInFlightSteps = Math.min(0, altInFlightSteps + consumedClicks);
+            }
+            if (altInFlightSteps == 0) {
+                altLastSentSteps = 0;
             }
             clampAltShiftY();
             captureAltPrevSnapshot(em);
-            if (touching || altFlinging) {
+            // If a post-settle finishing step just landed at 0, clear overflow cleanly!
+            if (!touching && !altFlinging && !altSettling && altInFlightSteps == 0 && Math.abs(altShiftY) < 1.5f) {
+                altShiftY = 0f;
+                clearAltOverflow();
+            } else if (touching || altFlinging) {
                 pumpAltSmoothSteps();
             }
         } else {
-            // No scroll shift detected (e.g. hit BOF/EOF, or content edited in place).
             if (altInFlightSteps != 0 && SystemClock.uptimeMillis() - altInFlightSentAt > 40L) {
                 if (altInFlightSteps > 0) altHitBottom = true;
                 else altHitTop = true;
                 altInFlightSteps = 0;
+                altLastSentSteps = 0;
                 clampAltShiftY();
             }
             captureAltPrevSnapshot(em);
