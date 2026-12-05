@@ -303,11 +303,6 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             @Override public void onScrollStateChanged(boolean scrolledUp, int linesFromBottom) {
                 updateJumpPill(scrolledUp, linesFromBottom);
             }
-            @Override public void onSendInput(String text) {
-                if (slot != null && slot.session != null && slot.session.isRunning()) {
-                    slot.session.write(text);
-                }
-            }
         });
         host.setTextSizePx(Ui.dp(this, textSizeDp));
         stageLayout.addView(host, new FrameLayout.LayoutParams(-1, -1));
@@ -1044,12 +1039,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     @Override public void onTitleChanged(TerminalSession s) {
         if (isFinishing() || isDestroyed()) return;
         if (slot != null && slot.session == s) {
-            String title = s.getTitle();
-            if (title != null && title.startsWith(TerminalHost.VIM_OSC_PREFIX)) {
-                if (host != null) host.onVimProtocolMessage(title);
-                return;
-            }
-            slot.shellTitle = title;
+            slot.shellTitle = s.getTitle();
             updateTaskDescription();
         }
     }

@@ -79,24 +79,4 @@ public class TerminalHostTest {
         // User typed 3 trailing spaces so cursor is at col 5
         assertEquals(-2, TerminalHost.computeTapCursorDelta(buf, 3, 20, 0, 5, 0, 3));
     }
-
-    @Test
-    public void parseVimStateDecodesAllFields() {
-        TerminalHost.VimState st = TerminalHost.parseVimState(
-                "__AGY_VIM__:s,top=1,bot=45,rows=46,os=12,tos=6,vtop=42,jmp=3,up=1,dn=1,ln=35,tot=200,ack=9,crow=14,seq=17");
-        assertEquals(1, st.top);
-        assertEquals(45, st.bot);
-        assertEquals(46, st.rows);
-        assertEquals(12, st.overscan);
-        assertEquals(6, st.topOverscan);
-        assertEquals(42L, st.vtop);
-        assertEquals(3, st.jumpId);
-        assertEquals(true, st.canUp);
-        assertEquals(true, st.canDown);
-        assertEquals(35L, st.lineNum);
-        assertEquals(200L, st.totalLines);
-        assertEquals(9, st.ack);
-        assertEquals(14, st.cursorRow);
-        assertEquals(17, st.seq);
-    }
 }

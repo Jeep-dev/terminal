@@ -3,13 +3,9 @@ package com.jeep.agyterminal;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.RecordingCanvas;
 import android.graphics.RectF;
-import android.graphics.RenderNode;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.SystemClock;
-import android.util.Log;
 import android.view.GestureDetector;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
@@ -23,7 +19,6 @@ import android.widget.PopupWindow;
 import com.termux.terminal.TerminalBuffer;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalRow;
-import com.termux.terminal.TextStyle;
 import com.termux.terminal.WcWidth;
 import com.termux.view.TerminalView;
 
@@ -31,47 +26,24 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
- * Wraps {@link TerminalView} to provide 120Hz VSync-synced sub-pixel smooth scrolling, instant
- * touch interruption of flings, scroll-position preservation while reading history, and a crisp
- * Material-style scrollbar.
+ * Wraps {@link TerminalView} to provide 120Hz VSync-synced smooth scrolling, instant touch
+ * interruption of flings, scroll-position preservation while reading history, full gesture control
+ * across alternate-screen and mouse-tracking apps (Vim, tmux, less, htop), pinch-to-zoom, and a
+ * crisp Material-style scrollbar.
  */
 final class TerminalHost extends FrameLayout {
-    static final String VIM_OSC_PREFIX = "__AGY_VIM__:";
-
     interface Listener {
         void onTap();
         void onScaleStep(int delta);
         void onScrollStateChanged(boolean scrolledUp, int linesFromBottom);
-        void onSendInput(String text);
     }
 
-    static final class VimState {
-        int top;
-        int bot;
-        int rows;
-        int overscan;
-        int topOverscan;
-        long vtop;
-        int jumpId;
-        boolean canUp;
-        boolean canDown;
-        long lineNum;
-        long totalLines;
-        int ack;
-        int cursorRow = -1;
-        int seq;
-    }
-
-    private static final String TAG = "AgyVim";
-    private static final int MAX_VIM_OVERSCAN_ROWS = 24;
-    private static final int MAX_ALT_STEP_LINES = 64;
+    private static final int MAX_ALT_STEP_LINES = 24;
     private static final int MAX_TAP_CURSOR_STEPS = 512;
+    private static final int MAX_ALT_TAP_STEPS = 120;
+    private static final float MOUSE_WHEEL_LINE_SCALE = 2.5f;
     private static final long SCROLLBAR_HOLD_MS = 900L;
     private static final long SCROLLBAR_FADE_MS = 260L;
-    private static final long VIM_PENDING_TIMEOUT_MS = 250L;
-    private static final long VIM_INFLIGHT_THROTTLE_MS = 35L;
-    private static final long VIM_FRAME_TIMEOUT_MS = 120L;
-    private static final int VIM_REQ_Q_SIZE = 32;
 
     final TerminalView view;
     private final Listener listener;
@@ -97,44 +69,16 @@ final class TerminalHost extends FrameLayout {
     private boolean flinging;
     private boolean altFlinging;
     private boolean stoppedFlingOnDown;
-    private boolean lastTapWasFlingStop;
     private int altLastFlingY;
+    private int mouseScrollCol = 1;
+    private int mouseScrollRow = 1;
+    private int lastSelCursorRow = -1;
+    private int lastSelCursorCol = -1;
     private boolean touching;
     private boolean lastReportedUp;
     private int lastReportedLines = -1;
     private int lastKnownRows = -1;
     private int lastKnownCols = -1;
-
-    // Patched Vim 120Hz sub-pixel smooth scroll protocol state.
-    private boolean vimSmoothActive;
-    private boolean vimHasVtop;
-    private int vimOverscanRows;
-    private int vimTopOverscan;
-    private int vimTopRow;
-    private int vimBotRow;
-    private int vimRows;
-    private long vimVtop;
-    private int vimJumpId;
-    private boolean vimCanUp;
-    private boolean vimCanDown;
-    private long vimLineNum = 1;
-    private long vimTotalLines;
-    private float vimShiftY;
-    private final int[] vimReqId = new int[VIM_REQ_Q_SIZE];
-    private final int[] vimReqSteps = new int[VIM_REQ_Q_SIZE];
-    private final long[] vimReqSentAt = new long[VIM_REQ_Q_SIZE];
-    private int vimReqHead;
-    private int vimReqTail;
-    private int vimNextReqId = 1;
-    private RenderNode vimRenderNode;
-    private int vimRenderNodeW;
-    private int vimRenderNodeH;
-    private boolean vimSnapshotDirty = true;
-    private boolean vimSuppressNextTextDirty;
-    private boolean vimInFrame;
-    private long vimFrameStartedAt;
-    private int lastVimSelCursorRow = -1;
-    private int lastVimSelCursorCol = -1;
 
     // Reflection bridge into Termux TextSelectionCursorController & handles for 120Hz selection scrolling.
     private boolean selReflectInit;
@@ -203,7 +147,7 @@ final class TerminalHost extends FrameLayout {
         @Override public void run() {
             if (!altFlinging) return;
             TerminalEmulator em = view.mEmulator;
-            if (em == null || !em.isAlternateBufferActive()) {
+            if (em == null || !isAltOrMouseMode(em)) {
                 cancelAltFling();
                 return;
             }
@@ -211,36 +155,13 @@ final class TerminalHost extends FrameLayout {
                 int currY = scroller.getCurrY();
                 float dy = currY - altLastFlingY;
                 altLastFlingY = currY;
-                if (vimSmoothActive) {
-                    float minRest = -(vimTopOverscan * (float) lineSpacing());
-                    if (dy < 0f && !vimCanUp && vimShiftY >= -0.25f) {
-                        vimShiftY = 0f;
-                        cancelAltFling();
-                        invalidate();
-                        lastScrollAt = SystemClock.uptimeMillis();
-                        postOnAnimation(fadeTick);
-                        return;
-                    }
-                    if (dy > 0f && !vimCanDown && vimShiftY <= minRest + 0.25f) {
-                        vimShiftY = minRest;
-                        cancelAltFling();
-                        invalidate();
-                        lastScrollAt = SystemClock.uptimeMillis();
-                        postOnAnimation(fadeTick);
-                        return;
-                    }
-                    advanceVimScroll(dy);
-                } else {
-                    handleAlternateScroll(dy);
-                }
+                handleAlternateScroll(dy);
                 if (!scroller.isFinished() && altFlinging) {
                     postOnAnimation(this);
                     return;
                 }
             }
             altFlinging = false;
-            lastScrollAt = SystemClock.uptimeMillis();
-            postOnAnimation(fadeTick);
         }
     };
 
@@ -287,19 +208,20 @@ final class TerminalHost extends FrameLayout {
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 if (stoppedFlingOnDown) {
                     stoppedFlingOnDown = false;
-                    lastTapWasFlingStop = true;
                     return true;
                 }
-                lastTapWasFlingStop = false;
                 if (view.isSelectingText()) {
-                    view.stopTextSelectionMode();
-                    vimSnapshotDirty = true;
+                    forceStopTextSelection();
                     invalidate();
                 } else {
                     view.requestFocus();
                     TerminalEmulator em = view.mEmulator;
-                    if (vimSmoothActive && em != null && em.isAlternateBufferActive()) {
-                        if (tryVimTap(e)) {
+                    if (em != null && em.isMouseTrackingActive()) {
+                        if (tryMouseTap(e)) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                        }
+                    } else if (em != null && em.isAlternateBufferActive()) {
+                        if (tryMoveAltCursorToTap(e)) {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                         }
                     } else if (tryMoveCursorToTap(e)) {
@@ -317,23 +239,6 @@ final class TerminalHost extends FrameLayout {
                 if (view.isSelectingText()) {
                     forceStopTextSelection();
                 }
-                if (vimSmoothActive && em.isAlternateBufferActive()) {
-                    cancelAltFling();
-                    float drawShiftY = currentVimDrawShiftY();
-                    float adjustedY = mapVimTouchYToViewY(e.getY(), drawShiftY);
-                    MotionEvent adjusted = MotionEvent.obtain(e);
-                    adjusted.setLocation(e.getX(), Math.max(0f, Math.min(Math.max(0, view.getHeight() - 1), adjustedY)));
-                    ignoreUntilUp = true;
-                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                    view.startTextSelectionMode(adjusted);
-                    adjusted.recycle();
-                    hookSelectionHandles();
-                    syncVimCursorToTap(e);
-                    vimSnapshotDirty = true;
-                    syncCurrentSelectionHandles();
-                    invalidate();
-                    return;
-                }
                 cancelScrollAnim();
                 float oldShiftY = currentShiftY();
                 float adjustedY = e.getY() - oldShiftY;
@@ -344,6 +249,9 @@ final class TerminalHost extends FrameLayout {
                 view.startTextSelectionMode(adjusted);
                 adjusted.recycle();
                 hookSelectionHandles();
+                if (em.isMouseTrackingActive()) {
+                    syncMouseCursorToTap(e);
+                }
                 syncCurrentSelectionHandles();
                 invalidate();
             }
@@ -351,12 +259,8 @@ final class TerminalHost extends FrameLayout {
             @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float distanceX, float distanceY) {
                 TerminalEmulator em = view.mEmulator;
                 if (em == null) return true;
-                if (em.isAlternateBufferActive()) {
-                    if (vimSmoothActive) {
-                        advanceVimScroll(distanceY);
-                    } else {
-                        handleAlternateScroll(distanceY);
-                    }
+                if (isAltOrMouseMode(em)) {
+                    handleAlternateScroll(distanceY);
                     return true;
                 }
                 animatingToBottom = false;
@@ -377,7 +281,7 @@ final class TerminalHost extends FrameLayout {
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float velocityX, float velocityY) {
                 TerminalEmulator em = view.mEmulator;
                 if (em == null) return true;
-                if (em.isAlternateBufferActive()) {
+                if (isAltOrMouseMode(em)) {
                     scroller.forceFinished(true);
                     altLastFlingY = 0;
                     scroller.fling(0, 0, 0, -Math.round(velocityY), 0, 0, -2_000_000, 2_000_000);
@@ -434,15 +338,13 @@ final class TerminalHost extends FrameLayout {
         view.setOnTouchListener((v, event) -> handleTouch(event));
     }
 
+    private static boolean isAltOrMouseMode(TerminalEmulator em) {
+        return em.isAlternateBufferActive() || em.isMouseTrackingActive();
+    }
+
     private boolean handleTouch(MotionEvent event) {
         TerminalEmulator em = view.mEmulator;
         if (em == null) return true;
-        if (!view.isSelectingText() && !vimSmoothActive && em.isMouseTrackingActive()) {
-            touching = false;
-            ignoreUntilUp = false;
-            altScrollRemainder = 0f;
-            return false;
-        }
 
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
@@ -462,6 +364,13 @@ final class TerminalHost extends FrameLayout {
             scaling = false;
             multiTouch = false;
             scaleAccum = 1f;
+            if (view.mRenderer != null) {
+                int[] colRow = view.getColumnAndRow(event, false);
+                if (colRow != null && colRow.length >= 2) {
+                    mouseScrollCol = Math.max(1, Math.min(em.mColumns, colRow[0] + 1));
+                    mouseScrollRow = Math.max(1, Math.min(em.mRows, colRow[1] + 1));
+                }
+            }
         } else if (ignoreUntilUp) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 ignoreUntilUp = false;
@@ -521,397 +430,56 @@ final class TerminalHost extends FrameLayout {
         removeCallbacks(altFlingTick);
     }
 
-    @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-        if (vimOverscanRows > 0 && getMeasuredHeight() > 0) {
-            int extraH = vimOverscanRows * lineSpacing();
-            int childW = MeasureSpec.makeMeasureSpec(getMeasuredWidth(), MeasureSpec.EXACTLY);
-            int childH = MeasureSpec.makeMeasureSpec(getMeasuredHeight() + extraH, MeasureSpec.EXACTLY);
-            view.measure(childW, childH);
-        }
-    }
-
-    @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
-        int w = right - left;
-        int h = bottom - top + (vimOverscanRows > 0 ? vimOverscanRows * lineSpacing() : 0);
-        view.layout(0, 0, w, h);
-    }
-
-    static VimState parseVimState(String msg) {
-        if (msg == null || !msg.startsWith(VIM_OSC_PREFIX + "s,")) return null;
-        VimState st = new VimState();
-        String body = msg.substring(VIM_OSC_PREFIX.length() + 2);
-        int start = 0;
-        int n = body.length();
-        while (start < n) {
-            int comma = body.indexOf(',', start);
-            if (comma < 0) comma = n;
-            int eq = body.indexOf('=', start);
-            if (eq > start && eq < comma) {
-                String k = body.substring(start, eq);
-                String v = body.substring(eq + 1, comma);
-                try {
-                    switch (k) {
-                        case "top": st.top = Integer.parseInt(v); break;
-                        case "bot": st.bot = Integer.parseInt(v); break;
-                        case "rows": st.rows = Integer.parseInt(v); break;
-                        case "os": st.overscan = Math.max(0, Math.min(MAX_VIM_OVERSCAN_ROWS, Integer.parseInt(v))); break;
-                        case "tos": st.topOverscan = Math.max(0, Math.min(MAX_VIM_OVERSCAN_ROWS / 2, Integer.parseInt(v))); break;
-                        case "vtop": st.vtop = Long.parseLong(v); break;
-                        case "jmp": st.jumpId = Integer.parseInt(v); break;
-                        case "up": st.canUp = Integer.parseInt(v) != 0; break;
-                        case "dn": st.canDown = Integer.parseInt(v) != 0; break;
-                        case "ln": st.lineNum = Long.parseLong(v); break;
-                        case "tot": st.totalLines = Long.parseLong(v); break;
-                        case "ack": st.ack = Integer.parseInt(v); break;
-                        case "crow": st.cursorRow = Integer.parseInt(v); break;
-                        case "seq": st.seq = Integer.parseInt(v); break;
-                    }
-                } catch (NumberFormatException ignored) {
-                }
-            }
-            start = comma + 1;
-        }
-        return st;
-    }
-
-    void onVimProtocolMessage(String msg) {
-        if (msg == null || !msg.startsWith(VIM_OSC_PREFIX)) return;
-        String payload = msg.substring(VIM_OSC_PREFIX.length());
-        if ("hi".equals(payload)) {
-            Log.i(TAG, "vim hi received, awaiting editor frame");
-            vimSmoothActive = true;
-            vimHasVtop = false;
-            vimTopOverscan = 0;
-            vimShiftY = 0f;
-            clearVimReqs();
-            vimInFrame = false;
-            vimSnapshotDirty = true;
-            cancelAltFling();
-            setVimOverscanRows(0);
-            listener.onSendInput("\033[?7700;1u");
-            invalidate();
-            return;
-        }
-        if ("off".equals(payload)) {
-            Log.i(TAG, "vim off received");
-            disableVimSmooth();
-            return;
-        }
-        if ("b".equals(payload)) {
-            TerminalEmulator em = view.mEmulator;
-            if (!vimInFrame && (vimRenderNode == null || vimSnapshotDirty) && em != null && view.mRenderer != null) {
-                recordVimRenderNode(em);
-            }
-            vimInFrame = true;
-            vimFrameStartedAt = SystemClock.uptimeMillis();
-            return;
-        }
-        VimState st = parseVimState(msg);
-        if (st == null) return;
-        vimInFrame = false;
-        boolean wasUninit = !vimHasVtop;
-        vimSmoothActive = true;
-        vimTopRow = Math.max(0, st.top);
-        vimBotRow = Math.max(vimTopRow, st.bot);
-        vimRows = Math.max(1, st.rows);
-        vimTopOverscan = Math.min(st.topOverscan, st.overscan);
-        vimCanUp = st.canUp;
-        vimCanDown = st.canDown;
-        vimLineNum = Math.max(1, st.lineNum);
-        vimTotalLines = Math.max(0, st.totalLines);
-        setVimOverscanRows(st.overscan);
-        boolean hadPendingReq = (vimReqHead != vimReqTail);
-        if (st.ack > 0) {
-            ackVimReqsUpTo(st.ack);
-        }
-        if (wasUninit) {
-            Log.i(TAG, "vim init state: top=" + vimTopRow + " bot=" + vimBotRow + " rows=" + vimRows + " os=" + st.overscan + " tos=" + vimTopOverscan + " tot=" + vimTotalLines);
-        }
-
-        int linePx = lineSpacing();
-        if (!vimHasVtop || st.jumpId != vimJumpId) {
-            vimVtop = st.vtop;
-            vimJumpId = st.jumpId;
-            vimHasVtop = true;
-            vimShiftY = -vimTopOverscan * (float) linePx;
-            clearVimReqs();
-            cancelAltFling();
-        } else {
-            long dv = st.vtop - vimVtop;
-            vimVtop = st.vtop;
-            boolean scrollDriven = touching || altFlinging || hadPendingReq;
-            if (scrollDriven) {
-                if (dv != 0) {
-                    vimShiftY += dv * (float) linePx;
-                    if (view.isSelectingText()) {
-                        shiftSelectionRowsBy(-(int) dv);
-                    }
-                }
-                clampVimShiftY();
-                if (touching || altFlinging) {
-                    pumpVimScrollSteps();
-                }
-            } else {
-                // Vim scrolled on its own (Insert mode Enter/wrap, j/k, G, /, etc.):
-                // never fight Vim's scroll or send rogue 7701/7702 commands back!
-                if (dv != 0) {
-                    if (view.isSelectingText()) {
-                        shiftSelectionRowsBy(-(int) dv);
-                    }
-                    vimShiftY = -vimTopOverscan * (float) linePx;
-                }
-                if (!view.isSelectingText()) {
-                    ensureVimCursorVisible(st.cursorRow);
-                }
-                clampVimShiftY();
-            }
-        }
+    /** Sends an exact 1-based left-mouse press + release to mouse-tracking apps (e.g. Vim mouse=a). */
+    private boolean tryMouseTap(MotionEvent e) {
         TerminalEmulator em = view.mEmulator;
-        if (em != null && view.mRenderer != null) {
-            recordVimRenderNode(em);
-            vimSuppressNextTextDirty = true;
-        } else {
-            vimSnapshotDirty = true;
-        }
-        invalidate();
-    }
-
-    private void clearVimReqs() {
-        vimReqHead = 0;
-        vimReqTail = 0;
-    }
-
-    private void pruneExpiredVimReqs(long now) {
-        while (vimReqHead != vimReqTail && now - vimReqSentAt[vimReqHead] > VIM_PENDING_TIMEOUT_MS) {
-            vimReqHead = (vimReqHead + 1) % VIM_REQ_Q_SIZE;
-        }
-    }
-
-    private void ackVimReqsUpTo(int ackId) {
-        while (vimReqHead != vimReqTail && vimReqId[vimReqHead] <= ackId) {
-            vimReqHead = (vimReqHead + 1) % VIM_REQ_Q_SIZE;
-        }
-    }
-
-    private int vimPendingStepsSum() {
-        int sum = 0;
-        int i = vimReqHead;
-        while (i != vimReqTail) {
-            sum += vimReqSteps[i];
-            i = (i + 1) % VIM_REQ_Q_SIZE;
-        }
-        return sum;
-    }
-
-    private int enqueueVimReq(int signedSteps) {
-        int id = vimNextReqId++;
-        if (vimNextReqId > 1_000_000_000) vimNextReqId = 1;
-        int nextTail = (vimReqTail + 1) % VIM_REQ_Q_SIZE;
-        if (nextTail == vimReqHead) {
-            vimReqHead = (vimReqHead + 1) % VIM_REQ_Q_SIZE;
-        }
-        vimReqId[vimReqTail] = id;
-        vimReqSteps[vimReqTail] = signedSteps;
-        vimReqSentAt[vimReqTail] = SystemClock.uptimeMillis();
-        vimReqTail = nextTail;
-        return id;
-    }
-
-    private void clampVimShiftY() {
-        int linePx = lineSpacing();
-        float minRest = -(vimTopOverscan * (float) linePx);
-        if (!vimCanUp && vimShiftY > 0f) vimShiftY = 0f;
-        if (!vimCanDown && vimShiftY < minRest) vimShiftY = minRest;
-        float hardMin = -((vimOverscanRows + 16) * (float) linePx);
-        float hardMax = vimCanUp ? (16f * linePx) : 0f;
-        vimShiftY = Math.max(hardMin, Math.min(hardMax, vimShiftY));
-        if (!vimCanUp && vimShiftY > 0f) vimShiftY = 0f;
-    }
-
-    private void setVimOverscanRows(int rows) {
-        int clamped = Math.max(0, Math.min(MAX_VIM_OVERSCAN_ROWS, rows));
-        if (vimOverscanRows == clamped) return;
-        vimOverscanRows = clamped;
-        vimSnapshotDirty = true;
-        view.requestLayout();
-        requestLayout();
-    }
-
-    private void releaseVimRenderNode() {
-        if (Build.VERSION.SDK_INT >= 29 && vimRenderNode != null) {
-            vimRenderNode.discardDisplayList();
-            vimRenderNode = null;
-        }
-        vimRenderNodeW = 0;
-        vimRenderNodeH = 0;
-        vimSnapshotDirty = true;
-        vimSuppressNextTextDirty = false;
-    }
-
-    private void recordVimRenderNode(TerminalEmulator em) {
-        if (Build.VERSION.SDK_INT < 29) {
-            vimSnapshotDirty = false;
-            return;
-        }
-        int w = view.getWidth();
-        int h = view.getHeight();
-        if (w <= 0 || h <= 0 || view.mRenderer == null) {
-            vimSnapshotDirty = true;
-            return;
-        }
-        if (vimRenderNode == null) {
-            vimRenderNode = new RenderNode("AgyVimFrame");
-        }
-        if (vimRenderNodeW != w || vimRenderNodeH != h) {
-            vimRenderNode.setPosition(0, 0, w, h);
-            vimRenderNodeW = w;
-            vimRenderNodeH = h;
-        }
-        readSelectionSelectors(selCoords);
-        RecordingCanvas rc = vimRenderNode.beginRecording(w, h);
-        try {
-            rc.drawColor(em.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND]);
-            view.mRenderer.render(em, rc, 0, selCoords[0], selCoords[1], selCoords[2], selCoords[3]);
-        } finally {
-            vimRenderNode.endRecording();
-        }
-        vimSnapshotDirty = false;
-    }
-
-    private void ensureVimCursorVisible(int cursorRow) {
-        if (vimOverscanRows <= 0 || vimBotRow <= vimTopRow + vimOverscanRows) return;
-        if (cursorRow < vimTopRow || cursorRow >= vimBotRow) return;
-        int linePx = lineSpacing();
-        int visRows = vimBotRow - vimTopRow - vimOverscanRows;
-        float drawShift = currentVimDrawShiftY();
-        float firstVis = vimTopRow - drawShift / (float) linePx;
-        float lastVis = firstVis + visRows - 1f;
-        if (cursorRow < firstVis - 0.1f) {
-            vimShiftY = -(cursorRow - vimTopRow) * (float) linePx;
-            clampVimShiftY();
-        } else if (cursorRow > lastVis + 0.1f) {
-            vimShiftY = -((cursorRow - vimTopRow) - (visRows - 1)) * (float) linePx;
-            clampVimShiftY();
-        }
-    }
-
-    private void disableVimSmooth() {
-        cancelAltFling();
-        vimSmoothActive = false;
-        vimHasVtop = false;
-        vimTopOverscan = 0;
-        vimShiftY = 0f;
-        clearVimReqs();
-        vimInFrame = false;
-        vimTopRow = 0;
-        vimBotRow = 0;
-        vimTotalLines = 0;
-        lastVimSelCursorRow = -1;
-        lastVimSelCursorCol = -1;
-        releaseVimRenderNode();
-        setVimOverscanRows(0);
-        invalidate();
-    }
-
-    private void advanceVimScroll(float distanceY) {
-        if (!vimSmoothActive || Math.abs(distanceY) < 0.001f) return;
-        vimShiftY -= distanceY;
-        clampVimShiftY();
-        pumpVimScrollSteps();
-        if (vimTotalLines > Math.max(1, vimBotRow - vimTopRow - vimOverscanRows)) {
-            scrollBarAlpha = 1f;
-            lastScrollAt = SystemClock.uptimeMillis();
-            removeCallbacks(fadeTick);
-            if (!touching && !altFlinging) postDelayed(fadeTick, SCROLLBAR_HOLD_MS);
-        }
-        invalidate();
-    }
-
-    private void pumpVimScrollSteps() {
-        int linePx = lineSpacing();
-        long now = SystemClock.uptimeMillis();
-        pruneExpiredVimReqs(now);
-        int pending = vimPendingStepsSum();
-        float effectiveShift = vimShiftY + pending * (float) linePx;
-        int half = vimOverscanRows / 2;
-        float center = vimOverscanRows >= 4 ? (-half * (float) linePx) : 0f;
-        int triggerLines = vimOverscanRows >= 16 ? 4 : (vimOverscanRows >= 8 ? 2 : 1);
-        float triggerPx = triggerLines * (float) linePx;
-
-        // Self-pacing: if a scroll request is already in-flight, wait for its ack before sending
-        // another unless we're nearing the overscan boundary or the in-flight request is slow.
-        if (vimReqHead != vimReqTail) {
-            float driftLines = Math.abs(effectiveShift - center) / (float) linePx;
-            long oldestAge = now - vimReqSentAt[vimReqHead];
-            if (driftLines < Math.max(triggerLines, half - 2) && oldestAge < VIM_INFLIGHT_THROTTLE_MS) {
-                return;
-            }
-        }
-
-        if (effectiveShift <= center - triggerPx && vimCanDown) {
-            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES, (int) Math.floor((center - effectiveShift) / linePx)));
-            int reqId = enqueueVimReq(steps);
-            listener.onSendInput("\033[?7701;" + steps + ";" + reqId + "u");
-        } else if (effectiveShift >= center + triggerPx && vimCanUp) {
-            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES, (int) Math.floor((effectiveShift - center) / linePx)));
-            int reqId = enqueueVimReq(-steps);
-            listener.onSendInput("\033[?7702;" + steps + ";" + reqId + "u");
-        } else if (vimOverscanRows < 4 && effectiveShift > 0f && vimCanUp) {
-            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES, (int) Math.ceil(effectiveShift / linePx)));
-            int reqId = enqueueVimReq(-steps);
-            listener.onSendInput("\033[?7702;" + steps + ";" + reqId + "u");
-        }
-    }
-
-    private float currentVimDrawShiftY() {
-        if (!vimSmoothActive || vimOverscanRows <= 0) return 0f;
-        int linePx = lineSpacing();
-        return Math.max(-(vimOverscanRows * (float) linePx), Math.min(0f, vimShiftY));
-    }
-
-    private float mapVimTouchYToViewY(float touchY, float drawShiftY) {
-        int linePx = lineSpacing();
-        int topOff = cachedTopOffset;
-        float topBandBottomY = vimTopRow > 0 ? (vimTopRow * (float) linePx + topOff) : 0f;
-        float viewportBottomY = (vimBotRow - vimOverscanRows) * (float) linePx + topOff;
-        if (vimOverscanRows > 0 && vimBotRow > vimTopRow + vimOverscanRows) {
-            if (touchY < topBandBottomY) return touchY;
-            if (touchY >= viewportBottomY) return touchY + vimOverscanRows * (float) linePx;
-            return touchY - drawShiftY;
-        }
-        return touchY;
-    }
-
-    private boolean tryVimTap(MotionEvent e) {
-        TerminalEmulator em = view.mEmulator;
-        if (em == null || view.mRenderer == null) return false;
-        int linePx = lineSpacing();
-        int topOff = cachedTopOffset;
-        float viewY = mapVimTouchYToViewY(e.getY(), currentVimDrawShiftY());
-        int row = Math.max(0, Math.min(em.mRows - 1, (int) Math.floor((viewY - topOff) / (double) linePx)));
+        if (em == null || view.mRenderer == null || !em.isMouseTrackingActive()) return false;
         int[] colAndRow = view.getColumnAndRow(e, false);
-        int col = (colAndRow != null && colAndRow.length >= 1) ? Math.max(0, Math.min(em.mColumns - 1, colAndRow[0])) : 0;
-        sendVimCursorTo(row, col);
+        if (colAndRow == null || colAndRow.length < 2) return false;
+        int col = Math.max(1, Math.min(em.mColumns, colAndRow[0] + 1));
+        int row = Math.max(1, Math.min(em.mRows, colAndRow[1] + 1));
+        em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col, row, true);
+        em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col, row, false);
         return true;
     }
 
-    private void syncVimCursorToTap(MotionEvent e) {
+    private void syncMouseCursorToTap(MotionEvent e) {
         TerminalEmulator em = view.mEmulator;
-        if (em == null || view.mRenderer == null) return;
-        int linePx = lineSpacing();
-        int topOff = cachedTopOffset;
-        float viewY = mapVimTouchYToViewY(e.getY(), currentVimDrawShiftY());
-        int row = Math.max(0, Math.min(em.mRows - 1, (int) Math.floor((viewY - topOff) / (double) linePx)));
+        if (em == null || view.mRenderer == null || !em.isMouseTrackingActive()) return;
         int[] colAndRow = view.getColumnAndRow(e, false);
-        int col = (colAndRow != null && colAndRow.length >= 1) ? Math.max(0, Math.min(em.mColumns - 1, colAndRow[0])) : 0;
-        lastVimSelCursorRow = row;
-        lastVimSelCursorCol = col;
-        sendVimCursorTo(row, col);
+        if (colAndRow == null || colAndRow.length < 2) return;
+        int col = Math.max(1, Math.min(em.mColumns, colAndRow[0] + 1));
+        int row = Math.max(1, Math.min(em.mRows, colAndRow[1] + 1));
+        lastSelCursorRow = row;
+        lastSelCursorCol = col;
+        em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col, row, true);
+        em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col, row, false);
     }
 
-    private void sendVimCursorTo(int row, int col) {
-        listener.onSendInput("\033[?7703;" + row + ";" + col + "u\033[?7704;" + row + ";" + col + "u");
+    /**
+     * Zero-config alternate-buffer cursor tap fallback when mouse tracking is off (e.g. Vim without
+     * mouse=a): moves cursor by arrow-key delta, skipping bottom-row prompts such as less/man.
+     */
+    private boolean tryMoveAltCursorToTap(MotionEvent e) {
+        TerminalEmulator em = view.mEmulator;
+        if (em == null || view.mRenderer == null || !em.isCursorEnabled()) return false;
+        int curRow = em.getCursorRow();
+        int curCol = em.getCursorCol();
+        // Skip bottom status/prompt line so tapping less/man to open keyboard won't scroll.
+        if (curRow < 0 || curRow >= em.mRows - 1) return false;
+        int[] colAndRow = view.getColumnAndRow(e, false);
+        if (colAndRow == null || colAndRow.length < 2) return false;
+        int tapCol = Math.max(0, Math.min(em.mColumns - 1, colAndRow[0]));
+        int tapRow = Math.max(0, Math.min(em.mRows - 2, colAndRow[1]));
+        int dRow = tapRow - curRow;
+        int dCol = tapCol - curCol;
+        if (dRow == 0 && dCol == 0) return false;
+        if (Math.abs(dRow) + Math.abs(dCol) > MAX_ALT_TAP_STEPS) return false;
+        int vKey = dRow < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
+        for (int i = 0; i < Math.abs(dRow); i++) view.handleKeyCode(vKey, 0);
+        int hKey = dCol < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+        for (int i = 0; i < Math.abs(dCol); i++) view.handleKeyCode(hKey, 0);
+        return true;
     }
 
     // ---- Termux TextSelectionCursorController reflection bridge ----
@@ -986,21 +554,8 @@ final class TerminalHost extends FrameLayout {
             }
         }
         view.stopTextSelectionMode();
-        lastVimSelCursorRow = -1;
-        lastVimSelCursorCol = -1;
-    }
-
-    private void shiftSelectionRowsBy(int deltaRows) {
-        if (deltaRows == 0 || !view.isSelectingText()) return;
-        Object ctrl = getSelectionController();
-        if (ctrl == null || fSelY1 == null || fSelY2 == null) return;
-        try {
-            int y1 = fSelY1.getInt(ctrl);
-            int y2 = fSelY2.getInt(ctrl);
-            fSelY1.setInt(ctrl, y1 + deltaRows);
-            fSelY2.setInt(ctrl, y2 + deltaRows);
-        } catch (Throwable ignored) {
-        }
+        lastSelCursorRow = -1;
+        lastSelCursorCol = -1;
     }
 
     private void hookSelectionHandles() {
@@ -1032,9 +587,8 @@ final class TerminalHost extends FrameLayout {
                     notifyScrollListener();
                 }
             }
-            if (vimSmoothActive && em != null && em.isAlternateBufferActive()) {
-                syncVimCursorToSelectionHandle(isStart);
-                vimSnapshotDirty = true;
+            if (em != null && em.isMouseTrackingActive()) {
+                syncMouseCursorToSelectionHandle(isStart);
             }
             syncCurrentSelectionHandles();
             invalidate();
@@ -1042,19 +596,20 @@ final class TerminalHost extends FrameLayout {
         });
     }
 
-    private void syncVimCursorToSelectionHandle(boolean isStart) {
+    private void syncMouseCursorToSelectionHandle(boolean isStart) {
         TerminalEmulator em = view.mEmulator;
-        if (em == null || !view.isSelectingText()) return;
+        if (em == null || !em.isMouseTrackingActive() || !view.isSelectingText()) return;
         readSelectionSelectors(selCoords);
         int row = isStart ? selCoords[0] : selCoords[1];
         int col = isStart ? selCoords[2] : selCoords[3];
         if (row < 0 || col < 0) return;
-        int clampedRow = Math.max(0, Math.min(em.mRows - 1, row));
-        int clampedCol = Math.max(0, Math.min(em.mColumns - 1, col));
-        if (clampedRow != lastVimSelCursorRow || clampedCol != lastVimSelCursorCol) {
-            lastVimSelCursorRow = clampedRow;
-            lastVimSelCursorCol = clampedCol;
-            sendVimCursorTo(clampedRow, clampedCol);
+        int col1 = Math.max(1, Math.min(em.mColumns, col + 1));
+        int row1 = Math.max(1, Math.min(em.mRows, row + 1));
+        if (row1 != lastSelCursorRow || col1 != lastSelCursorCol) {
+            lastSelCursorRow = row1;
+            lastSelCursorCol = col1;
+            em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col1, row1, true);
+            em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col1, row1, false);
         }
     }
 
@@ -1062,13 +617,7 @@ final class TerminalHost extends FrameLayout {
         if (!view.isSelectingText()) return;
         TerminalEmulator em = view.mEmulator;
         if (em == null) return;
-        if (vimSmoothActive && em.isAlternateBufferActive() && vimOverscanRows > 0 && vimBotRow > vimTopRow + vimOverscanRows) {
-            int linePx = lineSpacing();
-            float topBandBottomY = vimTopRow > 0 ? (vimTopRow * (float) linePx + cachedTopOffset) : 0f;
-            float viewportTopY = vimTopRow > 0 ? topBandBottomY : (float) cachedTopOffset;
-            float viewportBottomY = Math.min(getHeight(), (vimBotRow - vimOverscanRows) * (float) linePx + cachedTopOffset);
-            syncSelectionHandles(currentVimDrawShiftY(), viewportTopY, viewportBottomY);
-        } else if (!em.isAlternateBufferActive() && view.getTopRow() < 0) {
+        if (!em.isAlternateBufferActive() && view.getTopRow() < 0) {
             syncSelectionHandles(currentShiftY(), cachedTopOffset, getHeight());
         }
     }
@@ -1118,7 +667,6 @@ final class TerminalHost extends FrameLayout {
 
     void refreshThemeColors() {
         scrollBarColor = Ui.color(getContext(), R.color.text3);
-        vimSnapshotDirty = true;
         view.invalidate();
         invalidate();
     }
@@ -1162,13 +710,13 @@ final class TerminalHost extends FrameLayout {
         int scrolledOut = em.getScrollCounter();
         if (em.isAlternateBufferActive() && scrolledOut > 0) {
             // Alternate buffer has 0 transcript rows; clear scrollCounter before onScreenUpdated()
-            // so Termux does not auto-cancel active text selection when Vim scrolls!
+            // so Termux does not auto-cancel active text selection when Vim scrolls.
             em.clearScrollCounter();
             scrolledOut = 0;
         }
         view.onScreenUpdated();
         if (em.isAlternateBufferActive()) {
-            // Do NOT kill altFlinging / OverScroller on Vim redraw! Only clear main-screen scroll state.
+            // Keep altFlinging alive across Vim redraws; only reset main-buffer scroll state.
             if (flinging) {
                 flinging = false;
                 animatingToBottom = false;
@@ -1181,29 +729,10 @@ final class TerminalHost extends FrameLayout {
             savedLinesFromBottom = 0f;
             applyTopRow(0, false);
             notifyScrollListener();
-            if (vimSmoothActive) {
-                if (!vimInFrame || SystemClock.uptimeMillis() - vimFrameStartedAt > VIM_FRAME_TIMEOUT_MS) {
-                    vimInFrame = false;
-                    if (!touching && !altFlinging && !view.isSelectingText()) {
-                        ensureVimCursorVisible(em.getCursorRow());
-                    }
-                    if (vimSuppressNextTextDirty) {
-                        vimSuppressNextTextDirty = false;
-                    } else {
-                        vimSnapshotDirty = true;
-                        invalidate();
-                    }
-                }
-            } else {
-                invalidate();
-            }
+            invalidate();
             return;
         }
-        if (vimSmoothActive) {
-            disableVimSmooth();
-        }
         if (animatingToBottom) {
-            // Heading back to the live bottom: keep animating cleanly toward 0 without being pushed back by new output.
             setScrollYPx(scrollY, false);
             return;
         }
@@ -1269,13 +798,7 @@ final class TerminalHost extends FrameLayout {
         TerminalEmulator em = view.mEmulator;
         if (em == null) return;
         if (em.isAlternateBufferActive()) {
-            if (vimSmoothActive) {
-                int visRows = Math.max(1, vimBotRow - vimTopRow - vimOverscanRows);
-                int steps = Math.max(1, Math.round(Math.abs(screenFraction) * visRows));
-                listener.onSendInput((screenFraction > 0 ? "\033[?7701;" : "\033[?7702;") + steps + "u");
-            } else {
-                view.handleKeyCode(screenFraction < 0 ? KeyEvent.KEYCODE_PAGE_UP : KeyEvent.KEYCODE_PAGE_DOWN, 0);
-            }
+            view.handleKeyCode(screenFraction < 0 ? KeyEvent.KEYCODE_PAGE_UP : KeyEvent.KEYCODE_PAGE_DOWN, 0);
             return;
         }
         int maxPx = maxScrollPx();
@@ -1306,8 +829,7 @@ final class TerminalHost extends FrameLayout {
 
     /**
      * Moves the shell cursor horizontally to the tapped character when tapping within the current
-     * wrapped logical command line on the main screen buffer (leaves alternate-screen apps like
-     * Vim/Nano and mouse-tracking apps untouched).
+     * wrapped logical command line on the main screen buffer.
      */
     private boolean tryMoveCursorToTap(MotionEvent e) {
         TerminalEmulator em = view.mEmulator;
@@ -1469,15 +991,31 @@ final class TerminalHost extends FrameLayout {
     }
 
     private void handleAlternateScroll(float distanceY) {
-        int linePx = lineSpacing();
+        TerminalEmulator em = view.mEmulator;
+        if (em == null) return;
+        boolean mouseMode = em.isMouseTrackingActive();
+        float stepPx = mouseMode ? (lineSpacing() * MOUSE_WHEEL_LINE_SCALE) : (float) lineSpacing();
         altScrollRemainder += distanceY;
-        int steps = (int) (altScrollRemainder / linePx);
+        int steps = (int) (altScrollRemainder / stepPx);
         if (steps == 0) return;
-        altScrollRemainder -= steps * linePx;
+        altScrollRemainder -= steps * stepPx;
         int clamped = Math.max(-MAX_ALT_STEP_LINES, Math.min(MAX_ALT_STEP_LINES, steps));
-        int key = clamped < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
         int count = Math.abs(clamped);
-        for (int i = 0; i < count; i++) view.handleKeyCode(key, 0);
+        if (mouseMode) {
+            int col = Math.max(1, Math.min(em.mColumns, mouseScrollCol));
+            int row = Math.max(1, Math.min(em.mRows, mouseScrollRow));
+            int button = clamped < 0
+                    ? TerminalEmulator.MOUSE_WHEELUP_BUTTON
+                    : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON;
+            for (int i = 0; i < count; i++) {
+                em.sendMouseEvent(button, col, row, true);
+            }
+        } else {
+            int key = clamped < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
+            for (int i = 0; i < count; i++) {
+                view.handleKeyCode(key, 0);
+            }
+        }
     }
 
     private void applyTopRow(int topRow, boolean forceInvalidate) {
@@ -1551,17 +1089,12 @@ final class TerminalHost extends FrameLayout {
         cancelScrollAnim();
         touching = false;
         removeCallbacks(fadeTick);
-        releaseVimRenderNode();
         super.onDetachedFromWindow();
     }
 
     @Override public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
-        if (view.getTopRow() < 0 || scrollBarAlpha > 0.01f || vimSmoothActive || view.isSelectingText()) {
-            if (vimSmoothActive && !vimSuppressNextTextDirty
-                    && (!vimInFrame || SystemClock.uptimeMillis() - vimFrameStartedAt > VIM_FRAME_TIMEOUT_MS)) {
-                vimSnapshotDirty = true;
-            }
+        if (view.getTopRow() < 0 || scrollBarAlpha > 0.01f || view.isSelectingText()) {
             invalidate();
         }
     }
@@ -1569,82 +1102,6 @@ final class TerminalHost extends FrameLayout {
     @Override protected void dispatchDraw(Canvas canvas) {
         TerminalEmulator em = view.mEmulator;
         int topRow = view.getTopRow();
-        boolean vimPixelRender = vimSmoothActive
-                && em != null
-                && view.mRenderer != null
-                && em.isAlternateBufferActive()
-                && vimOverscanRows > 0
-                && vimBotRow > vimTopRow + vimOverscanRows;
-        if (vimPixelRender) {
-            int linePx = lineSpacing();
-            int topOff = cachedTopOffset;
-            int hostW = getWidth();
-            int hostH = getHeight();
-            float topBandBottomY = vimTopRow > 0 ? (vimTopRow * (float) linePx + topOff) : 0f;
-            float viewportTopY = vimTopRow > 0 ? topBandBottomY : (float) topOff;
-            float viewportBottomY = Math.min(hostH, (vimBotRow - vimOverscanRows) * (float) linePx + topOff);
-            float drawShiftY = currentVimDrawShiftY();
-
-            boolean frameTimedOut = vimInFrame && (SystemClock.uptimeMillis() - vimFrameStartedAt > VIM_FRAME_TIMEOUT_MS);
-            if (frameTimedOut) vimInFrame = false;
-            boolean useRenderNode = Build.VERSION.SDK_INT >= 29 && canvas.isHardwareAccelerated();
-            if (useRenderNode) {
-                if ((vimRenderNode == null || !vimRenderNode.hasDisplayList() || vimSnapshotDirty) && !vimInFrame) {
-                    recordVimRenderNode(em);
-                }
-            }
-
-            if (useRenderNode && vimRenderNode != null && vimRenderNode.hasDisplayList()) {
-                if (topBandBottomY > 0f) {
-                    int sTop = canvas.save();
-                    canvas.clipRect(0f, 0f, hostW, topBandBottomY);
-                    canvas.drawRenderNode(vimRenderNode);
-                    canvas.restoreToCount(sTop);
-                }
-                if (viewportBottomY > viewportTopY) {
-                    int sMid = canvas.save();
-                    canvas.clipRect(0f, viewportTopY, hostW, viewportBottomY);
-                    canvas.translate(0f, drawShiftY);
-                    canvas.drawRenderNode(vimRenderNode);
-                    canvas.restoreToCount(sMid);
-                }
-                if (viewportBottomY < hostH) {
-                    int sBot = canvas.save();
-                    canvas.clipRect(0f, viewportBottomY, hostW, hostH);
-                    canvas.translate(0f, -vimOverscanRows * (float) linePx);
-                    canvas.drawRenderNode(vimRenderNode);
-                    canvas.restoreToCount(sBot);
-                }
-            } else {
-                readSelectionSelectors(selCoords);
-                if (topBandBottomY > 0f) {
-                    int sTop = canvas.save();
-                    canvas.clipRect(0f, 0f, hostW, topBandBottomY);
-                    view.mRenderer.render(em, canvas, 0, selCoords[0], selCoords[1], selCoords[2], selCoords[3]);
-                    canvas.restoreToCount(sTop);
-                }
-                if (viewportBottomY > viewportTopY) {
-                    int sMid = canvas.save();
-                    canvas.clipRect(0f, viewportTopY, hostW, viewportBottomY);
-                    canvas.translate(0f, drawShiftY);
-                    view.mRenderer.render(em, canvas, 0, selCoords[0], selCoords[1], selCoords[2], selCoords[3]);
-                    canvas.restoreToCount(sMid);
-                }
-                if (viewportBottomY < hostH) {
-                    int sBot = canvas.save();
-                    canvas.clipRect(0f, viewportBottomY, hostW, hostH);
-                    canvas.translate(0f, -vimOverscanRows * (float) linePx);
-                    view.mRenderer.render(em, canvas, 0, selCoords[0], selCoords[1], selCoords[2], selCoords[3]);
-                    canvas.restoreToCount(sBot);
-                }
-            }
-            if (view.isSelectingText()) {
-                syncSelectionHandles(drawShiftY, viewportTopY, viewportBottomY);
-            }
-            drawScrollBar(canvas);
-            return;
-        }
-
         boolean customScrollRender = em != null
                 && view.mRenderer != null
                 && !em.isAlternateBufferActive()
@@ -1683,23 +1140,12 @@ final class TerminalHost extends FrameLayout {
 
     private void drawScrollBar(Canvas canvas) {
         if (scrollBarAlpha <= 0.01f) return;
+        int maxPx = maxScrollPx();
         int h = getHeight();
-        if (h <= 0) return;
-        float thumbH;
-        float progress;
-        if (vimSmoothActive && view.mEmulator != null && view.mEmulator.isAlternateBufferActive()) {
-            int visRows = Math.max(1, vimBotRow - vimTopRow - vimOverscanRows);
-            if (vimTotalLines <= visRows) return;
-            thumbH = Math.max(scrollBarMinHeight, h * (visRows / (float) vimTotalLines));
-            float linePos = (vimLineNum - 1f) - (currentVimDrawShiftY() / (float) lineSpacing());
-            progress = Math.max(0f, Math.min(1f, linePos / Math.max(1f, vimTotalLines - 1f)));
-        } else {
-            int maxPx = maxScrollPx();
-            if (maxPx <= 0) return;
-            float totalPx = h + maxPx;
-            thumbH = Math.max(scrollBarMinHeight, h * (h / totalPx));
-            progress = 1f + scrollY / maxPx;
-        }
+        if (maxPx <= 0 || h <= 0) return;
+        float totalPx = h + maxPx;
+        float thumbH = Math.max(scrollBarMinHeight, h * (h / totalPx));
+        float progress = 1f + scrollY / maxPx;
         float top = Math.max(scrollBarMargin, Math.min(h - thumbH - scrollBarMargin, progress * (h - thumbH - scrollBarMargin * 2) + scrollBarMargin));
         float right = getWidth() - scrollBarMargin;
         float left = right - scrollBarWidth;
