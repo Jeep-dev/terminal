@@ -12,6 +12,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.OverScroller;
 import android.widget.PopupWindow;
@@ -19,6 +20,7 @@ import android.widget.PopupWindow;
 import com.termux.terminal.TerminalBuffer;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalRow;
+import com.termux.terminal.TextStyle;
 import com.termux.terminal.WcWidth;
 import com.termux.view.TerminalView;
 
@@ -26,10 +28,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
- * Wraps {@link TerminalView} to provide 120Hz VSync-synced smooth scrolling, instant touch
- * interruption of flings, scroll-position preservation while reading history, full gesture control
- * across alternate-screen and mouse-tracking apps (Vim, tmux, less, htop), pinch-to-zoom, and a
- * crisp Material-style scrollbar.
+ * Wraps {@link TerminalView} to provide true 120Hz VSync-synced sub-pixel smooth scrolling on BOTH
+ * the main scrollback buffer and alternate-screen / mouse-tracking apps (stock Vim in Normal,
+ * Insert, and Visual modes, less, man, htop, tmux) with zero custom Vim binary patches, instant
+ * touch interruption of flings, accurate tap-to-cursor, pinch-to-zoom, and a Material scrollbar.
  */
 final class TerminalHost extends FrameLayout {
     interface Listener {
@@ -38,9 +40,29 @@ final class TerminalHost extends FrameLayout {
         void onScrollStateChanged(boolean scrolledUp, int linesFromBottom);
     }
 
-    private static final int MAX_ALT_STEP_LINES = 24;
+    /** Result of comparing consecutive alternate-screen snapshots to detect scroll shift & viewport bounds. */
+    static final class AltScrollMatch {
+        final int shift;
+        final int regionTop;
+        final int regionBot;
+
+        AltScrollMatch(int shift, int regionTop, int regionBot) {
+            this.shift = shift;
+            this.regionTop = regionTop;
+            this.regionBot = regionBot;
+        }
+    }
+
+    private static final int MAX_ALT_STEP_LINES = 16;
+    private static final int MAX_ALT_DETECT_SHIFT = 16;
+    private static final int MAX_ALT_OVERFLOW_ROWS = 16;
     private static final int MAX_TAP_CURSOR_STEPS = 512;
     private static final int MAX_ALT_TAP_STEPS = 120;
+    static final long DEFAULT_STYLE =
+            (((long) (TextStyle.COLOR_INDEX_FOREGROUND & 0x1FF)) << 40)
+            | (((long) (TextStyle.COLOR_INDEX_BACKGROUND & 0x1FF)) << 16);
+    private static final long ALT_INFLIGHT_TIMEOUT_MS = 120L;
+    private static final long ALT_SETTLE_DURATION_MS = 110L;
     private static final long SCROLLBAR_HOLD_MS = 900L;
     private static final long SCROLLBAR_FADE_MS = 260L;
 
@@ -49,6 +71,7 @@ final class TerminalHost extends FrameLayout {
     private final OverScroller scroller;
     private final GestureDetector gestureDetector;
     private final ScaleGestureDetector scaleDetector;
+    private final DecelerateInterpolator settleInterpolator = new DecelerateInterpolator(2.0f);
     private final Paint metricPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint scrollBarPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF scrollBarRect = new RectF();
@@ -57,7 +80,6 @@ final class TerminalHost extends FrameLayout {
     private float scrollY;
     private float savedLinesFromBottom;
     private float flingExtraOffset;
-    private float altScrollRemainder;
     private float scaleAccum = 1f;
     private boolean followBottom = true;
     private boolean animatingToBottom;
@@ -67,6 +89,7 @@ final class TerminalHost extends FrameLayout {
     private boolean multiTouch;
     private boolean flinging;
     private boolean altFlinging;
+    private boolean altSettling;
     private boolean stoppedFlingOnDown;
     private int altLastFlingY;
     private int mouseScrollCol = 1;
@@ -78,6 +101,37 @@ final class TerminalHost extends FrameLayout {
     private int lastReportedLines = -1;
     private int lastKnownRows = -1;
     private int lastKnownCols = -1;
+
+    // 120Hz sub-pixel smooth scroll state for alternate-buffer / mouse-tracking apps (pure RAM, zero Vim patches).
+    private float altShiftY;
+    private float altSettleStartY;
+    private long altSettleStartMs;
+    private int altInFlightSteps;
+    private long altInFlightSentAt;
+    private int altLastDir; // +1 = scrolling down into file, -1 = scrolling up
+    private boolean altHitTop;
+    private boolean altHitBottom;
+    private int altRegionTop;
+    private int altRegionBot;
+    private boolean altRegionValid;
+    private TerminalRow[] altPrevRows;
+    private int altPrevRowCount;
+    private int altPrevCols;
+    private final TerminalRow[] altTopBuf = new TerminalRow[MAX_ALT_OVERFLOW_ROWS];
+    private int altTopCount;
+    private final TerminalRow[] altBotBuf = new TerminalRow[MAX_ALT_OVERFLOW_ROWS];
+    private int altBotCount;
+    private TerminalBuffer altCompositeBuf;
+    private TerminalBuffer altPinnedBuf;
+    private TerminalRow altEmptyRow;
+    private int altCompositeRows;
+    private int altCompositeCols;
+
+    // Reflection bridge into TerminalEmulator & TerminalBuffer for zero-copy single-pass hardware rendering.
+    private boolean emReflectInit;
+    private Field fEmScreen;
+    private Field fEmCursorRow;
+    private Field fBufLines;
 
     // Reflection bridge into Termux TextSelectionCursorController & handles for 120Hz selection scrolling.
     private boolean selReflectInit;
@@ -154,13 +208,53 @@ final class TerminalHost extends FrameLayout {
                 int currY = scroller.getCurrY();
                 float dy = currY - altLastFlingY;
                 altLastFlingY = currY;
-                handleAlternateScroll(dy);
+                if (dy > 0f && altHitBottom && altShiftY <= 0.25f) {
+                    altShiftY = 0f;
+                    cancelAltFling();
+                    clearAltOverflow();
+                    invalidate();
+                    return;
+                }
+                if (dy < 0f && altHitTop && altShiftY >= -0.25f) {
+                    altShiftY = 0f;
+                    cancelAltFling();
+                    clearAltOverflow();
+                    invalidate();
+                    return;
+                }
+                advanceAltSmoothScroll(dy);
                 if (!scroller.isFinished() && altFlinging) {
                     postOnAnimation(this);
                     return;
                 }
             }
             altFlinging = false;
+            startAltSettle();
+        }
+    };
+
+    private final Runnable altSettleTick = new Runnable() {
+        @Override public void run() {
+            if (!altSettling) return;
+            TerminalEmulator em = view.mEmulator;
+            if (em == null || !isAltOrMouseMode(em)) {
+                cancelAltSettle();
+                clearAltOverflow();
+                return;
+            }
+            long elapsed = SystemClock.uptimeMillis() - altSettleStartMs;
+            float t = Math.min(1f, elapsed / (float) ALT_SETTLE_DURATION_MS);
+            float eased = settleInterpolator.getInterpolation(t);
+            altShiftY = altSettleStartY * (1f - eased);
+            if (t >= 1f || Math.abs(altShiftY) < 0.35f) {
+                altSettling = false;
+                altShiftY = 0f;
+                clearAltOverflow();
+                invalidate();
+                return;
+            }
+            invalidate();
+            postOnAnimation(this);
         }
     };
 
@@ -207,6 +301,9 @@ final class TerminalHost extends FrameLayout {
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 if (stoppedFlingOnDown) {
                     stoppedFlingOnDown = false;
+                    if (isAltOrMouseModeSafe() && Math.abs(altShiftY) >= 0.5f) {
+                        startAltSettle();
+                    }
                     return true;
                 }
                 if (view.isSelectingText()) {
@@ -216,10 +313,12 @@ final class TerminalHost extends FrameLayout {
                     view.requestFocus();
                     TerminalEmulator em = view.mEmulator;
                     if (em != null && em.isMouseTrackingActive()) {
+                        snapAltToRestBeforeTap();
                         if (tryMouseTap(e)) {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                         }
                     } else if (em != null && em.isAlternateBufferActive()) {
+                        snapAltToRestBeforeTap();
                         if (tryMoveAltCursorToTap(e)) {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                         }
@@ -239,6 +338,9 @@ final class TerminalHost extends FrameLayout {
                     forceStopTextSelection();
                 }
                 cancelScrollAnim();
+                if (isAltOrMouseMode(em)) {
+                    snapAltToRestBeforeTap();
+                }
                 float oldShiftY = currentShiftY();
                 float adjustedY = e.getY() - oldShiftY;
                 MotionEvent adjusted = MotionEvent.obtain(e);
@@ -259,7 +361,7 @@ final class TerminalHost extends FrameLayout {
                 TerminalEmulator em = view.mEmulator;
                 if (em == null) return true;
                 if (isAltOrMouseMode(em)) {
-                    handleAlternateScroll(distanceY);
+                    advanceAltSmoothScroll(distanceY);
                     return true;
                 }
                 animatingToBottom = false;
@@ -281,6 +383,7 @@ final class TerminalHost extends FrameLayout {
                 TerminalEmulator em = view.mEmulator;
                 if (em == null) return true;
                 if (isAltOrMouseMode(em)) {
+                    cancelAltSettle();
                     scroller.forceFinished(true);
                     altLastFlingY = 0;
                     scroller.fling(0, 0, 0, -Math.round(velocityY), 0, 0, -2_000_000, 2_000_000);
@@ -341,6 +444,11 @@ final class TerminalHost extends FrameLayout {
         return em.isAlternateBufferActive() || em.isMouseTrackingActive();
     }
 
+    private boolean isAltOrMouseModeSafe() {
+        TerminalEmulator em = view.mEmulator;
+        return em != null && isAltOrMouseMode(em);
+    }
+
     private boolean handleTouch(MotionEvent event) {
         TerminalEmulator em = view.mEmulator;
         if (em == null) return true;
@@ -352,17 +460,22 @@ final class TerminalHost extends FrameLayout {
             touching = true;
             flinging = false;
             altFlinging = false;
+            cancelAltSettle();
             animatingToBottom = false;
             lastDragDown = false;
             flingExtraOffset = 0f;
+            altHitTop = false;
+            altHitBottom = false;
             scroller.forceFinished(true);
             removeCallbacks(flingTick);
             removeCallbacks(altFlingTick);
             removeCallbacks(fadeTick);
-            altScrollRemainder = 0f;
             scaling = false;
             multiTouch = false;
             scaleAccum = 1f;
+            if (isAltOrMouseMode(em)) {
+                ensureAltPrevSnapshot(em);
+            }
             if (view.mRenderer != null) {
                 int[] colRow = view.getColumnAndRow(event, false);
                 if (colRow != null && colRow.length >= 2) {
@@ -399,8 +512,8 @@ final class TerminalHost extends FrameLayout {
             touching = false;
             multiTouch = false;
             ignoreUntilUp = false;
-            if (!altFlinging) {
-                altScrollRemainder = 0f;
+            if (isAltOrMouseMode(em) && !altFlinging && !altSettling && Math.abs(altShiftY) >= 0.5f) {
+                startAltSettle();
             }
             if (!flinging && lastDragDown && scrollY >= -lineSpacing() * 0.5f) {
                 followBottom = true;
@@ -418,6 +531,7 @@ final class TerminalHost extends FrameLayout {
     private void cancelScrollAnim() {
         flinging = false;
         altFlinging = false;
+        cancelAltSettle();
         animatingToBottom = false;
         flingExtraOffset = 0f;
         scroller.forceFinished(true);
@@ -429,6 +543,440 @@ final class TerminalHost extends FrameLayout {
         altFlinging = false;
         scroller.forceFinished(true);
         removeCallbacks(altFlingTick);
+    }
+
+    private void cancelAltSettle() {
+        altSettling = false;
+        removeCallbacks(altSettleTick);
+    }
+
+    private void clearAltOverflow() {
+        altTopCount = 0;
+        altBotCount = 0;
+        altInFlightSteps = 0;
+    }
+
+    private void resetAltSmoothState() {
+        cancelAltFling();
+        cancelAltSettle();
+        altShiftY = 0f;
+        altLastDir = 0;
+        altHitTop = false;
+        altHitBottom = false;
+        altRegionValid = false;
+        altPrevRowCount = 0;
+        altPrevCols = 0;
+        clearAltOverflow();
+    }
+
+    private void snapAltToRestBeforeTap() {
+        cancelAltSettle();
+        if (Math.abs(altShiftY) < 0.5f) {
+            altShiftY = 0f;
+            clearAltOverflow();
+            return;
+        }
+        int linePx = lineSpacing();
+        int rewindRows = Math.round(altShiftY / (float) linePx);
+        if (rewindRows != 0) {
+            sendAltScrollSteps(-rewindRows);
+        }
+        altShiftY = 0f;
+        clearAltOverflow();
+        invalidate();
+    }
+
+    /**
+     * Settles any fractional / lookahead sub-row offset cleanly onto the nearest integer row when
+     * the user stops dragging or a fling ends, so at rest the screen always matches live Vim 1:1.
+     */
+    private void startAltSettle() {
+        if (Math.abs(altShiftY) < 0.5f) {
+            altShiftY = 0f;
+            clearAltOverflow();
+            invalidate();
+            return;
+        }
+        int linePx = lineSpacing();
+        float drawShift = currentAltDrawShiftY();
+        int rewindRows = Math.round(drawShift / (float) linePx);
+        if (rewindRows != 0) {
+            // Rewind lookahead rows so the viewport stops on the exact row the user released on.
+            sendAltScrollSteps(-rewindRows);
+            altInFlightSteps -= rewindRows;
+            altInFlightSentAt = SystemClock.uptimeMillis();
+        }
+        altShiftY = drawShift;
+        altSettleStartY = altShiftY;
+        altSettleStartMs = SystemClock.uptimeMillis();
+        altSettling = true;
+        removeCallbacks(altSettleTick);
+        postOnAnimation(altSettleTick);
+    }
+
+    private void advanceAltSmoothScroll(float distanceY) {
+        TerminalEmulator em = view.mEmulator;
+        if (em == null || Math.abs(distanceY) < 0.001f) return;
+        cancelAltSettle();
+        ensureAltPrevSnapshot(em);
+        if (distanceY > 0f) {
+            altLastDir = 1;
+            altHitTop = false;
+        } else {
+            altLastDir = -1;
+            altHitBottom = false;
+        }
+        altShiftY -= distanceY;
+        clampAltShiftY();
+        pumpAltSmoothSteps();
+        invalidate();
+    }
+
+    private void clampAltShiftY() {
+        int linePx = lineSpacing();
+        float maxUp = (MAX_ALT_OVERFLOW_ROWS + 4) * (float) linePx;
+        if (altHitTop && altShiftY > altTopCount * (float) linePx) {
+            altShiftY = altTopCount * (float) linePx;
+        }
+        if (altHitBottom && altShiftY < -altBotCount * (float) linePx) {
+            altShiftY = -altBotCount * (float) linePx;
+        }
+        altShiftY = Math.max(-maxUp, Math.min(maxUp, altShiftY));
+    }
+
+    private void pumpAltSmoothSteps() {
+        int linePx = lineSpacing();
+        long now = SystemClock.uptimeMillis();
+        if (altInFlightSteps != 0 && now - altInFlightSentAt > ALT_INFLIGHT_TIMEOUT_MS) {
+            // Timed out with no screen shift: likely at BOF or EOF.
+            if (altInFlightSteps > 0) altHitBottom = true;
+            else altHitTop = true;
+            altInFlightSteps = 0;
+            clampAltShiftY();
+        }
+        float predicted = altShiftY + altInFlightSteps * (float) linePx;
+        // Keep 1.5 rows of lookahead in the active scroll direction so Vim's ~1ms reply always
+        // arrives well before sub-pixel shift hits the edge of the buffered rows.
+        if (predicted < linePx && (altLastDir > 0 || predicted < -0.5f) && !altHitBottom) {
+            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES,
+                    (int) Math.ceil((1.5f * linePx - predicted) / (double) linePx)));
+            sendAltScrollSteps(steps);
+            altInFlightSteps += steps;
+            altInFlightSentAt = now;
+        } else if (predicted > -linePx && (altLastDir < 0 || predicted > 0.5f) && !altHitTop) {
+            int steps = Math.max(1, Math.min(MAX_ALT_STEP_LINES,
+                    (int) Math.ceil((predicted + 1.5f * linePx) / (double) linePx)));
+            sendAltScrollSteps(-steps);
+            altInFlightSteps -= steps;
+            altInFlightSentAt = now;
+        }
+    }
+
+    /** Sends signed scroll steps (+ = scroll down into file, - = scroll up toward earlier lines). */
+    private void sendAltScrollSteps(int signedSteps) {
+        TerminalEmulator em = view.mEmulator;
+        if (em == null || signedSteps == 0) return;
+        int count = Math.min(MAX_ALT_STEP_LINES, Math.abs(signedSteps));
+        if (em.isMouseTrackingActive()) {
+            int col = Math.max(1, Math.min(em.mColumns, mouseScrollCol));
+            int row = Math.max(1, Math.min(em.mRows, mouseScrollRow));
+            int button = signedSteps < 0
+                    ? TerminalEmulator.MOUSE_WHEELUP_BUTTON
+                    : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON;
+            for (int i = 0; i < count; i++) {
+                em.sendMouseEvent(button, col, row, true);
+            }
+        } else {
+            int key = signedSteps < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
+            for (int i = 0; i < count; i++) {
+                view.handleKeyCode(key, 0);
+            }
+        }
+    }
+
+    private float currentAltDrawShiftY() {
+        int linePx = lineSpacing();
+        float minShift = -(altBotCount * (float) linePx);
+        float maxShift = altTopCount * (float) linePx;
+        return Math.max(minShift, Math.min(maxShift, altShiftY));
+    }
+
+    // ---- Alternate-screen snapshot & row-shift detection ----
+
+    private void ensureAltPrevSnapshot(TerminalEmulator em) {
+        int rows = em.mRows;
+        int cols = em.mColumns;
+        if (rows <= 0 || cols <= 0) return;
+        if (altPrevRows != null && altPrevRowCount == rows && altPrevCols == cols) return;
+        captureAltPrevSnapshot(em);
+    }
+
+    private void captureAltPrevSnapshot(TerminalEmulator em) {
+        int rows = em.mRows;
+        int cols = em.mColumns;
+        if (rows <= 0 || cols <= 0) return;
+        TerminalBuffer screen = em.getScreen();
+        if (altPrevRows == null || altPrevRows.length < rows || altPrevCols != cols) {
+            altPrevRows = new TerminalRow[rows];
+            for (int r = 0; r < rows; r++) {
+                altPrevRows[r] = new TerminalRow(cols, DEFAULT_STYLE);
+            }
+        }
+        for (int r = 0; r < rows; r++) {
+            TerminalRow src = rowAt(screen, r);
+            copyRow(altPrevRows[r], src, cols);
+        }
+        altPrevRowCount = rows;
+        altPrevCols = cols;
+    }
+
+    private static void copyRow(TerminalRow dst, TerminalRow src, int cols) {
+        dst.clear(DEFAULT_STYLE);
+        dst.copyInterval(src, 0, cols, 0);
+    }
+
+    private TerminalRow cloneRow(TerminalRow src, int cols) {
+        TerminalRow copy = new TerminalRow(cols, DEFAULT_STYLE);
+        copyRow(copy, src, cols);
+        return copy;
+    }
+
+    private void pushTopOverflow(TerminalRow row) {
+        int moveCount = Math.min(altTopCount, MAX_ALT_OVERFLOW_ROWS - 1);
+        if (moveCount > 0) {
+            System.arraycopy(altTopBuf, 0, altTopBuf, 1, moveCount);
+        }
+        altTopBuf[0] = row;
+        altTopCount = Math.min(MAX_ALT_OVERFLOW_ROWS, altTopCount + 1);
+    }
+
+    private void popTopOverflow(int n) {
+        if (n <= 0 || altTopCount <= 0) return;
+        if (n >= altTopCount) {
+            altTopCount = 0;
+            return;
+        }
+        int rem = altTopCount - n;
+        System.arraycopy(altTopBuf, n, altTopBuf, 0, rem);
+        altTopCount = rem;
+    }
+
+    private void pushBotOverflow(TerminalRow row) {
+        int moveCount = Math.min(altBotCount, MAX_ALT_OVERFLOW_ROWS - 1);
+        if (moveCount > 0) {
+            System.arraycopy(altBotBuf, 0, altBotBuf, 1, moveCount);
+        }
+        altBotBuf[0] = row;
+        altBotCount = Math.min(MAX_ALT_OVERFLOW_ROWS, altBotCount + 1);
+    }
+
+    private void popBotOverflow(int n) {
+        if (n <= 0 || altBotCount <= 0) return;
+        if (n >= altBotCount) {
+            altBotCount = 0;
+            return;
+        }
+        int rem = altBotCount - n;
+        System.arraycopy(altBotBuf, n, altBotBuf, 0, rem);
+        altBotCount = rem;
+    }
+
+    /**
+     * Compares previous screen rows against the current {@link TerminalBuffer} to detect an exact
+     * integer vertical scroll shift {@code k} and the scrolling viewport bounds {@code [regionTop, regionBot)}.
+     * Positive {@code k} means content moved UP (scrolled down into the file: {@code cur[r] == prev[r + k]}).
+     * Negative {@code k} means content moved DOWN (scrolled up toward earlier lines).
+     * Returns {@code null} when no scroll shift occurred (at BOF/EOF, typing, jump, or prompt).
+     */
+    static AltScrollMatch detectScrollShift(TerminalRow[] prev, TerminalBuffer cur,
+                                            int rows, int cols, int expectedDir) {
+        if (prev == null || cur == null || rows < 6 || cols <= 0 || prev.length < rows) return null;
+        TerminalRow[] curRows = new TerminalRow[rows];
+        boolean[] curDistinct = new boolean[rows];
+        int sameZeroDistinct = 0;
+        for (int r = 0; r < rows; r++) {
+            curRows[r] = rowAt(cur, r);
+            curDistinct[r] = isDistinctContentRow(curRows[r]);
+            if (curDistinct[r] && rowsEqual(curRows[r], prev[r], cols)) {
+                sameZeroDistinct++;
+            }
+        }
+
+        int maxK = Math.min(MAX_ALT_DETECT_SHIFT, rows - 4);
+        int bestK = 0;
+        int bestDistinct = 0;
+        int bestTotal = 0;
+        int bestTop = 0;
+        int bestBot = 0;
+
+        for (int mag = 1; mag <= maxK; mag++) {
+            for (int pass = 0; pass < 2; pass++) {
+                int k = (expectedDir < 0)
+                        ? (pass == 0 ? -mag : mag)
+                        : (pass == 0 ? mag : -mag);
+                int rStart = Math.max(0, -k);
+                int rEnd = Math.min(rows - 1, rows - 1 - k);
+                int overlap = rEnd - rStart + 1;
+                if (overlap < 4) continue;
+
+                // Scan for the longest matched band allowing up to 1 isolated mismatch (e.g. cursorline).
+                int runStart = -1;
+                int runDistinct = 0;
+                int runTotal = 0;
+                int runMismatches = 0;
+                int lastMatchR = -1;
+
+                int candTop = -1;
+                int candBot = -1;
+                int candDistinct = 0;
+                int candTotal = 0;
+
+                for (int r = rStart; r <= rEnd; r++) {
+                    boolean eq = rowsEqual(curRows[r], prev[r + k], cols);
+                    if (eq) {
+                        if (runStart < 0) {
+                            runStart = r;
+                            runDistinct = 0;
+                            runTotal = 0;
+                            runMismatches = 0;
+                        }
+                        runTotal++;
+                        if (curDistinct[r]) runDistinct++;
+                        lastMatchR = r;
+                        runMismatches = 0;
+                    } else if (runStart >= 0) {
+                        runMismatches++;
+                        if (runMismatches > 1) {
+                            if (runDistinct > candDistinct || (runDistinct == candDistinct && runTotal > candTotal)) {
+                                candTop = runStart;
+                                candBot = lastMatchR;
+                                candDistinct = runDistinct;
+                                candTotal = runTotal;
+                            }
+                            runStart = -1;
+                        }
+                    }
+                }
+                if (runStart >= 0) {
+                    if (runDistinct > candDistinct || (runDistinct == candDistinct && runTotal > candTotal)) {
+                        candTop = runStart;
+                        candBot = lastMatchR;
+                        candDistinct = runDistinct;
+                        candTotal = runTotal;
+                    }
+                }
+
+                if (candTop < 0) continue;
+                int bandLen = candBot - candTop + 1;
+                int minBand = Math.max(4, Math.min(overlap - 1, rows / 3));
+                if (bandLen < minBand) continue;
+                if (candTotal * 10 < bandLen * 7) continue;
+
+                // Require distinct (non-blank, non-tilde) content matches to beat unshifted k=0.
+                boolean enoughDistinct = candDistinct >= 3 && candDistinct > sameZeroDistinct;
+                boolean allBlankValid = candDistinct == 0 && sameZeroDistinct == 0 && candTotal >= rows / 2;
+                if (!enoughDistinct && !allBlankValid) continue;
+
+                boolean better = false;
+                if (candDistinct > bestDistinct) {
+                    better = true;
+                } else if (candDistinct == bestDistinct && candDistinct > 0) {
+                    boolean kMatchesDir = (expectedDir > 0 && k > 0) || (expectedDir < 0 && k < 0);
+                    boolean bestMatchesDir = (expectedDir > 0 && bestK > 0) || (expectedDir < 0 && bestK < 0);
+                    if (kMatchesDir && !bestMatchesDir) {
+                        better = true;
+                    } else if (kMatchesDir == bestMatchesDir && candTotal > bestTotal) {
+                        better = true;
+                    }
+                }
+                if (better) {
+                    bestK = k;
+                    bestDistinct = candDistinct;
+                    bestTotal = candTotal;
+                    bestTop = candTop;
+                    bestBot = candBot;
+                }
+            }
+        }
+
+        if (bestK == 0) return null;
+
+        int regionTop;
+        int regionBot;
+        if (bestK > 0) {
+            regionTop = bestTop;
+            if (regionTop == 1 && !rowsEqual(curRows[0], prev[0], cols)) {
+                regionTop = 0;
+            }
+            regionBot = Math.min(rows, bestBot + bestK + 1);
+        } else {
+            int s = -bestK;
+            regionTop = Math.max(0, bestTop - s);
+            regionBot = Math.min(rows, bestBot + 1);
+        }
+        if (regionBot - regionTop < 4) return null;
+        return new AltScrollMatch(bestK, regionTop, regionBot);
+    }
+
+    private static boolean isDistinctContentRow(TerminalRow row) {
+        char[] text = row.mText;
+        int used = row.getSpaceUsed();
+        int nonSpace = 0;
+        char first = 0;
+        for (int i = 0; i < used; i++) {
+            char c = text[i];
+            if (c != ' ' && c != '\0') {
+                if (nonSpace == 0) first = c;
+                nonSpace++;
+                if (nonSpace > 1) return true;
+            }
+        }
+        // Single '~' (Vim empty-line filler) or all-blank lines are not distinct anchors.
+        return nonSpace == 1 && first != '~';
+    }
+
+    private static boolean rowsEqual(TerminalRow a, TerminalRow b, int cols) {
+        int ua = a.getSpaceUsed();
+        int ub = b.getSpaceUsed();
+        if (ua != ub) return false;
+        char[] ta = a.mText;
+        char[] tb = b.mText;
+        for (int i = 0; i < ua; i++) {
+            if (ta[i] != tb[i]) return false;
+        }
+        return true;
+    }
+
+    private boolean ensureEmulatorReflection() {
+        if (emReflectInit) return fEmScreen != null && fEmCursorRow != null && fBufLines != null;
+        emReflectInit = true;
+        try {
+            fEmScreen = TerminalEmulator.class.getDeclaredField("mScreen");
+            fEmScreen.setAccessible(true);
+            fEmCursorRow = TerminalEmulator.class.getDeclaredField("mCursorRow");
+            fEmCursorRow.setAccessible(true);
+            fBufLines = TerminalBuffer.class.getDeclaredField("mLines");
+            fBufLines.setAccessible(true);
+            return true;
+        } catch (Throwable t) {
+            fEmScreen = null;
+            fEmCursorRow = null;
+            fBufLines = null;
+            return false;
+        }
+    }
+
+    private boolean ensureCompositeBuffers(int rows, int cols) {
+        if (!ensureEmulatorReflection()) return false;
+        int needRows = rows + 2;
+        if (altCompositeBuf == null || altCompositeRows != needRows || altCompositeCols != cols) {
+            altCompositeBuf = new TerminalBuffer(cols, needRows, needRows);
+            altPinnedBuf = new TerminalBuffer(cols, rows, rows);
+            altEmptyRow = new TerminalRow(cols, DEFAULT_STYLE);
+            altCompositeRows = needRows;
+            altCompositeCols = cols;
+        }
+        return true;
     }
 
     /** Sends an exact 1-based left-mouse press + release to mouse-tracking apps (e.g. Vim mouse=a). */
@@ -466,7 +1014,6 @@ final class TerminalHost extends FrameLayout {
         if (em == null || view.mRenderer == null || !em.isCursorEnabled()) return false;
         int curRow = em.getCursorRow();
         int curCol = em.getCursorCol();
-        // Skip bottom status/prompt line so tapping less/man to open keyboard won't scroll.
         if (curRow < 0 || curRow >= em.mRows - 1) return false;
         int[] colAndRow = view.getColumnAndRow(e, false);
         if (colAndRow == null || colAndRow.length < 2) return false;
@@ -546,6 +1093,17 @@ final class TerminalHost extends FrameLayout {
         }
     }
 
+    private void shiftSelectionRowsBy(int deltaRows) {
+        if (deltaRows == 0 || !view.isSelectingText()) return;
+        Object ctrl = getSelectionController();
+        if (ctrl == null || fSelY1 == null || fSelY2 == null) return;
+        try {
+            fSelY1.setInt(ctrl, fSelY1.getInt(ctrl) + deltaRows);
+            fSelY2.setInt(ctrl, fSelY2.getInt(ctrl) + deltaRows);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void forceStopTextSelection() {
         Object ctrl = getSelectionController();
         if (ctrl != null && fSelShowStartTime != null) {
@@ -618,7 +1176,12 @@ final class TerminalHost extends FrameLayout {
         if (!view.isSelectingText()) return;
         TerminalEmulator em = view.mEmulator;
         if (em == null) return;
-        if (!em.isAlternateBufferActive() && view.getTopRow() < 0) {
+        if (isAltOrMouseMode(em) && altRegionValid) {
+            int linePx = lineSpacing();
+            float topY = cachedTopOffset + altRegionTop * (float) linePx;
+            float botY = Math.min(getHeight(), cachedTopOffset + altRegionBot * (float) linePx);
+            syncSelectionHandles(currentAltDrawShiftY(), topY, botY);
+        } else if (!em.isAlternateBufferActive() && view.getTopRow() < 0) {
             syncSelectionHandles(currentShiftY(), cachedTopOffset, getHeight());
         }
     }
@@ -675,6 +1238,7 @@ final class TerminalHost extends FrameLayout {
     /** Updates font size on TerminalView and caches the exact top baseline offset used by TerminalRenderer. */
     void setTextSizePx(int textSizePx) {
         cancelScrollAnim();
+        resetAltSmoothState();
         metricPaint.setTypeface(Typeface.MONOSPACE);
         metricPaint.setAntiAlias(true);
         metricPaint.setTextSize(textSizePx);
@@ -716,8 +1280,7 @@ final class TerminalHost extends FrameLayout {
             scrolledOut = 0;
         }
         view.onScreenUpdated();
-        if (em.isAlternateBufferActive()) {
-            // Keep altFlinging alive across Vim redraws; only reset main-buffer scroll state.
+        if (isAltOrMouseMode(em)) {
             if (flinging) {
                 flinging = false;
                 animatingToBottom = false;
@@ -730,8 +1293,13 @@ final class TerminalHost extends FrameLayout {
             savedLinesFromBottom = 0f;
             applyTopRow(0, false);
             notifyScrollListener();
+
+            handleAltScreenUpdated(em);
             invalidate();
             return;
+        }
+        if (altRegionValid || altTopCount > 0 || altBotCount > 0 || Math.abs(altShiftY) > 0.01f) {
+            resetAltSmoothState();
         }
         if (animatingToBottom) {
             setScrollYPx(scrollY, false);
@@ -748,6 +1316,83 @@ final class TerminalHost extends FrameLayout {
             notifyScrollListener();
         }
         invalidate();
+    }
+
+    private void handleAltScreenUpdated(TerminalEmulator em) {
+        int rows = em.mRows;
+        int cols = em.mColumns;
+        boolean scrollActive = touching || altFlinging || altSettling || altInFlightSteps != 0;
+        if (!scrollActive || altPrevRows == null || altPrevRowCount != rows || altPrevCols != cols) {
+            // Unrelated screen update (typing in Insert mode, G jump, : cmdline, resize, etc.):
+            // stay 100% live 1:1 with zero residual shift or overflow artifacts.
+            if (!touching && !altFlinging && !altSettling) {
+                altShiftY = 0f;
+                clearAltOverflow();
+            }
+            captureAltPrevSnapshot(em);
+            return;
+        }
+
+        int expectedDir = altInFlightSteps != 0 ? Integer.signum(altInFlightSteps) : altLastDir;
+        AltScrollMatch match = detectScrollShift(altPrevRows, em.getScreen(), rows, cols, expectedDir);
+        if (match != null && match.shift != 0) {
+            int k = match.shift;
+            int linePx = lineSpacing();
+            if (!altRegionValid || altRegionTop != match.regionTop || altRegionBot != match.regionBot) {
+                // Viewport region changed (e.g. tabline/statusline appeared): refresh region cleanly.
+                if (altRegionValid) {
+                    clearAltOverflow();
+                }
+                altRegionTop = match.regionTop;
+                altRegionBot = match.regionBot;
+                altRegionValid = true;
+            }
+            if (k > 0) {
+                altHitBottom = false;
+                for (int i = 0; i < k && altRegionTop + i < altPrevRowCount; i++) {
+                    pushTopOverflow(cloneRow(altPrevRows[altRegionTop + i], cols));
+                }
+                popBotOverflow(k);
+            } else {
+                altHitTop = false;
+                int s = -k;
+                for (int i = 0; i < s && altRegionBot - 1 - i >= 0; i++) {
+                    pushBotOverflow(cloneRow(altPrevRows[altRegionBot - 1 - i], cols));
+                }
+                popTopOverflow(s);
+            }
+            altShiftY += k * (float) linePx;
+            if (altSettling) {
+                altSettleStartY = altShiftY;
+                altSettleStartMs = SystemClock.uptimeMillis();
+            }
+            if (view.isSelectingText()) {
+                shiftSelectionRowsBy(-k);
+            }
+            if ((altInFlightSteps > 0 && k > 0) || (altInFlightSteps < 0 && k < 0)) {
+                if (Math.abs(k) >= Math.abs(altInFlightSteps)) {
+                    altInFlightSteps = 0;
+                } else {
+                    altInFlightSteps -= k;
+                }
+            } else if (altInFlightSteps != 0) {
+                altInFlightSteps -= k;
+            }
+            clampAltShiftY();
+            captureAltPrevSnapshot(em);
+            if (touching || altFlinging) {
+                pumpAltSmoothSteps();
+            }
+        } else {
+            // No scroll shift detected (e.g. hit BOF/EOF, or content edited in place).
+            if (altInFlightSteps != 0 && SystemClock.uptimeMillis() - altInFlightSentAt > 40L) {
+                if (altInFlightSteps > 0) altHitBottom = true;
+                else altHitTop = true;
+                altInFlightSteps = 0;
+                clampAltShiftY();
+            }
+            captureAltPrevSnapshot(em);
+        }
     }
 
     private void finishFollowBottom() {
@@ -799,6 +1444,7 @@ final class TerminalHost extends FrameLayout {
         TerminalEmulator em = view.mEmulator;
         if (em == null) return;
         if (em.isAlternateBufferActive()) {
+            resetAltSmoothState();
             view.handleKeyCode(screenFraction < 0 ? KeyEvent.KEYCODE_PAGE_UP : KeyEvent.KEYCODE_PAGE_DOWN, 0);
             return;
         }
@@ -977,6 +1623,7 @@ final class TerminalHost extends FrameLayout {
         if (!em.isAlternateBufferActive() || colsChanged) {
             cancelScrollAnim();
         }
+        resetAltSmoothState();
         lastKnownRows = em.mRows;
         lastKnownCols = em.mColumns;
         if (em.isAlternateBufferActive() || followBottom || savedLinesFromBottom <= 0.25f) {
@@ -989,34 +1636,6 @@ final class TerminalHost extends FrameLayout {
         }
         notifyScrollListener();
         invalidate();
-    }
-
-    private void handleAlternateScroll(float distanceY) {
-        TerminalEmulator em = view.mEmulator;
-        if (em == null) return;
-        boolean mouseMode = em.isMouseTrackingActive();
-        float stepPx = (float) lineSpacing();
-        altScrollRemainder += distanceY;
-        int steps = (int) (altScrollRemainder / stepPx);
-        if (steps == 0) return;
-        altScrollRemainder -= steps * stepPx;
-        int clamped = Math.max(-MAX_ALT_STEP_LINES, Math.min(MAX_ALT_STEP_LINES, steps));
-        int count = Math.abs(clamped);
-        if (mouseMode) {
-            int col = Math.max(1, Math.min(em.mColumns, mouseScrollCol));
-            int row = Math.max(1, Math.min(em.mRows, mouseScrollRow));
-            int button = clamped < 0
-                    ? TerminalEmulator.MOUSE_WHEELUP_BUTTON
-                    : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON;
-            for (int i = 0; i < count; i++) {
-                em.sendMouseEvent(button, col, row, true);
-            }
-        } else {
-            int key = clamped < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
-            for (int i = 0; i < count; i++) {
-                view.handleKeyCode(key, 0);
-            }
-        }
     }
 
     private void applyTopRow(int topRow, boolean forceInvalidate) {
@@ -1088,6 +1707,7 @@ final class TerminalHost extends FrameLayout {
 
     @Override protected void onDetachedFromWindow() {
         cancelScrollAnim();
+        resetAltSmoothState();
         touching = false;
         removeCallbacks(fadeTick);
         super.onDetachedFromWindow();
@@ -1095,13 +1715,21 @@ final class TerminalHost extends FrameLayout {
 
     @Override public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
-        if (view.getTopRow() < 0 || scrollBarAlpha > 0.01f || view.isSelectingText()) {
+        if (view.getTopRow() < 0 || scrollBarAlpha > 0.01f || view.isSelectingText()
+                || (isAltOrMouseModeSafe() && Math.abs(altShiftY) >= 0.25f)) {
             invalidate();
         }
     }
 
     @Override protected void dispatchDraw(Canvas canvas) {
         TerminalEmulator em = view.mEmulator;
+        if (em != null && view.mRenderer != null && isAltOrMouseMode(em) && altRegionValid) {
+            float drawShiftY = currentAltDrawShiftY();
+            if (Math.abs(drawShiftY) >= 0.25f && renderAltSubPixel(canvas, em, drawShiftY)) {
+                return;
+            }
+        }
+
         int topRow = view.getTopRow();
         boolean customScrollRender = em != null
                 && view.mRenderer != null
@@ -1137,6 +1765,115 @@ final class TerminalHost extends FrameLayout {
             }
         }
         drawScrollBar(canvas);
+    }
+
+    /**
+     * Zero-copy single-pass hardware-Canvas sub-pixel render for alternate-buffer apps.
+     * Composes cloned overflow rows + live buffer rows by pointer reference (0 bitmap allocs, 0 GPU upload).
+     */
+    private boolean renderAltSubPixel(Canvas canvas, TerminalEmulator em, float drawShiftY) {
+        int origRows = em.mRows;
+        int cols = em.mColumns;
+        if (origRows <= 0 || cols <= 0) return false;
+        int regTop = Math.max(0, Math.min(origRows - 1, altRegionTop));
+        int regBot = Math.max(regTop + 1, Math.min(origRows, altRegionBot));
+        int visRows = regBot - regTop;
+        if (!ensureCompositeBuffers(origRows, cols)) return false;
+
+        int linePx = lineSpacing();
+        int topOff = cachedTopOffset;
+        int hostW = getWidth();
+        int hostH = getHeight();
+        int firstV = (int) Math.floor(-drawShiftY / (double) linePx);
+        float fracShiftY = drawShiftY + firstV * (float) linePx; // in (-linePx, 0]
+        int drawCount = Math.min(altCompositeRows, visRows + 1);
+
+        TerminalBuffer liveScreen = em.getScreen();
+        int origCursorRow = em.getCursorRow();
+        readSelectionSelectors(selCoords);
+
+        try {
+            TerminalRow[] compLines = (TerminalRow[]) fBufLines.get(altCompositeBuf);
+            TerminalRow[] pinLines = (TerminalRow[]) fBufLines.get(altPinnedBuf);
+            if (compLines == null || pinLines == null) return false;
+
+            for (int i = 0; i < drawCount; i++) {
+                int v = firstV + i;
+                TerminalRow src;
+                if (v < 0) {
+                    int idx = -v - 1;
+                    src = idx < altTopCount ? altTopBuf[idx] : altEmptyRow;
+                } else if (v < visRows) {
+                    src = rowAt(liveScreen, regTop + v);
+                } else {
+                    int idx = v - visRows;
+                    src = idx < altBotCount ? altBotBuf[idx] : altEmptyRow;
+                }
+                compLines[i] = src;
+            }
+
+            float viewportTopY = topOff + regTop * (float) linePx;
+            float viewportBotY = Math.min(hostH, topOff + regBot * (float) linePx);
+
+            // 1. Pinned top band (e.g. tabline), if any.
+            if (regTop > 0) {
+                for (int r = 0; r < regTop; r++) {
+                    pinLines[r] = rowAt(liveScreen, r);
+                }
+                fEmScreen.set(em, altPinnedBuf);
+                em.mRows = regTop;
+                fEmCursorRow.setInt(em, (origCursorRow >= 0 && origCursorRow < regTop) ? origCursorRow : -1);
+                int sTop = canvas.save();
+                canvas.clipRect(0f, 0f, hostW, viewportTopY);
+                view.mRenderer.render(em, canvas, 0, -1, -1, -1, -1);
+                canvas.restoreToCount(sTop);
+            }
+
+            // 2. Smoothly translated main viewport (single-pass hardware GPU draw).
+            int compCursorRow = (origCursorRow >= regTop && origCursorRow < regBot)
+                    ? ((origCursorRow - regTop) - firstV) : -1;
+            int selY1 = selCoords[0] >= 0 ? ((selCoords[0] - regTop) - firstV) : -1;
+            int selY2 = selCoords[1] >= 0 ? ((selCoords[1] - regTop) - firstV) : -1;
+            fEmScreen.set(em, altCompositeBuf);
+            em.mRows = drawCount;
+            fEmCursorRow.setInt(em, compCursorRow);
+            int sMid = canvas.save();
+            canvas.clipRect(0f, viewportTopY, hostW, viewportBotY);
+            canvas.translate(0f, regTop * (float) linePx + fracShiftY);
+            view.mRenderer.render(em, canvas, 0, selY1, selY2, selCoords[2], selCoords[3]);
+            canvas.restoreToCount(sMid);
+
+            // 3. Pinned bottom band (e.g. Vim statusline / -- INSERT -- / ruler), if any.
+            if (regBot < origRows) {
+                int botCount = origRows - regBot;
+                for (int i = 0; i < botCount; i++) {
+                    pinLines[i] = rowAt(liveScreen, regBot + i);
+                }
+                fEmScreen.set(em, altPinnedBuf);
+                em.mRows = botCount;
+                fEmCursorRow.setInt(em, (origCursorRow >= regBot && origCursorRow < origRows)
+                        ? (origCursorRow - regBot) : -1);
+                int sBot = canvas.save();
+                canvas.clipRect(0f, viewportBotY, hostW, hostH);
+                canvas.translate(0f, regBot * (float) linePx);
+                view.mRenderer.render(em, canvas, 0, -1, -1, -1, -1);
+                canvas.restoreToCount(sBot);
+            }
+
+            if (view.isSelectingText()) {
+                syncSelectionHandles(drawShiftY, viewportTopY, viewportBotY);
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try {
+                fEmScreen.set(em, liveScreen);
+                em.mRows = origRows;
+                fEmCursorRow.setInt(em, origCursorRow);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void drawScrollBar(Canvas canvas) {

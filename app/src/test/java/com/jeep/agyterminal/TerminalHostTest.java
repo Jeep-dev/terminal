@@ -1,11 +1,15 @@
 package com.jeep.agyterminal;
 
 import com.termux.terminal.TerminalBuffer;
+import com.termux.terminal.TerminalRow;
+import com.termux.terminal.TextStyle;
 import com.termux.terminal.WcWidth;
 
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 
 public class TerminalHostTest {
 
@@ -78,5 +82,92 @@ public class TerminalHostTest {
         writeText(buf, 0, 0, "ls");
         // User typed 3 trailing spaces so cursor is at col 5
         assertEquals(-2, TerminalHost.computeTapCursorDelta(buf, 3, 20, 0, 5, 0, 3));
+    }
+
+    private static TerminalRow[] snapshot(TerminalBuffer buf, int rows, int cols) {
+        TerminalRow[] out = new TerminalRow[rows];
+        for (int r = 0; r < rows; r++) {
+            out[r] = new TerminalRow(cols, TerminalHost.DEFAULT_STYLE);
+            TerminalRow src = buf.allocateFullLineIfNecessary(buf.externalToInternalRow(r));
+            out[r].copyInterval(src, 0, cols, 0);
+        }
+        return out;
+    }
+
+    private static TerminalBuffer makeVimScreen(int rows, int cols, int startLine, String tabline, String statusline) {
+        TerminalBuffer buf = new TerminalBuffer(cols, rows, rows);
+        int top = tabline != null ? 1 : 0;
+        int bot = statusline != null ? rows - 1 : rows;
+        if (tabline != null) writeText(buf, 0, 0, tabline);
+        for (int r = top; r < bot; r++) {
+            int ln = startLine + (r - top);
+            writeText(buf, r, 0, "line " + ln + " code_content_" + (ln * 7));
+        }
+        if (statusline != null) writeText(buf, rows - 1, 0, statusline);
+        return buf;
+    }
+
+    @Test
+    public void detectScrollShiftDownAndUpWithStatusline() {
+        int rows = 20, cols = 40;
+        TerminalBuffer before = makeVimScreen(rows, cols, 10, null, "-- INSERT --   15,4   2%");
+        TerminalRow[] prev = snapshot(before, rows, cols);
+
+        // Scroll down 1 row: viewport rows 0..18 shift up by 1, row 19 stays pinned statusline.
+        TerminalBuffer afterDown1 = makeVimScreen(rows, cols, 11, null, "-- INSERT --   16,4   2%");
+        TerminalHost.AltScrollMatch mDown1 = TerminalHost.detectScrollShift(prev, afterDown1, rows, cols, 1);
+        assertNotNull(mDown1);
+        assertEquals(1, mDown1.shift);
+        assertEquals(0, mDown1.regionTop);
+        assertEquals(19, mDown1.regionBot);
+
+        // Scroll down 3 rows (e.g. fast fling or default Vim ver:3).
+        TerminalBuffer afterDown3 = makeVimScreen(rows, cols, 13, null, "-- INSERT --   18,4   2%");
+        TerminalHost.AltScrollMatch mDown3 = TerminalHost.detectScrollShift(prev, afterDown3, rows, cols, 1);
+        assertNotNull(mDown3);
+        assertEquals(3, mDown3.shift);
+        assertEquals(0, mDown3.regionTop);
+        assertEquals(19, mDown3.regionBot);
+
+        // Scroll up 1 row: viewport rows 0..18 shift down by 1, row 19 stays pinned statusline.
+        TerminalBuffer afterUp1 = makeVimScreen(rows, cols, 9, null, "-- INSERT --   14,4   2%");
+        TerminalHost.AltScrollMatch mUp1 = TerminalHost.detectScrollShift(prev, afterUp1, rows, cols, -1);
+        assertNotNull(mUp1);
+        assertEquals(-1, mUp1.shift);
+        assertEquals(0, mUp1.regionTop);
+        assertEquals(19, mUp1.regionBot);
+    }
+
+    @Test
+    public void detectScrollShiftPinsTablineAndStatusline() {
+        int rows = 20, cols = 40;
+        TerminalBuffer before = makeVimScreen(rows, cols, 50, " [1] term.c  [2] move.c ", "term.c   55,1   5%");
+        TerminalRow[] prev = snapshot(before, rows, cols);
+
+        TerminalBuffer after = makeVimScreen(rows, cols, 52, " [1] term.c  [2] move.c ", "term.c   57,1   5%");
+        TerminalHost.AltScrollMatch m = TerminalHost.detectScrollShift(prev, after, rows, cols, 1);
+        assertNotNull(m);
+        assertEquals(2, m.shift);
+        assertEquals(1, m.regionTop);
+        assertEquals(19, m.regionBot);
+    }
+
+    @Test
+    public void detectScrollShiftRejectsNoScrollInsertTypingAndTildeEof() {
+        int rows = 20, cols = 40;
+        // 1. Insert mode typing on 1 line (no scroll) -> must return null!
+        TerminalBuffer before = makeVimScreen(rows, cols, 10, null, "-- INSERT --   15,4   2%");
+        TerminalRow[] prev = snapshot(before, rows, cols);
+        TerminalBuffer edited = makeVimScreen(rows, cols, 10, null, "-- INSERT --   15,9   2%");
+        writeText(edited, 5, 0, "EDITED LINE IN INSERT MODE");
+        assertNull(TerminalHost.detectScrollShift(prev, edited, rows, cols, 1));
+
+        // 2. Short 4-line file padded with '~' at EOF (didn't scroll) -> must return null!
+        TerminalBuffer shortBuf = new TerminalBuffer(cols, rows, rows);
+        for (int r = 0; r < 4; r++) writeText(shortBuf, r, 0, "short line " + r);
+        for (int r = 4; r < rows - 1; r++) writeText(shortBuf, r, 0, "~");
+        writeText(shortBuf, rows - 1, 0, "1,1 All");
+        TerminalRow[] shortPrev = snapshot(shortBuf, rows, cols);
+        assertNull(TerminalHost.detectScrollShift(shortPrev, shortBuf, rows, cols, 1));
     }
 }
