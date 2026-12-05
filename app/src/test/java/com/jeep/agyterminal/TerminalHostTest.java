@@ -1,15 +1,23 @@
 package com.jeep.agyterminal;
 
 import com.termux.terminal.TerminalBuffer;
+import com.termux.terminal.TerminalEmulator;
+import com.termux.terminal.TerminalOutput;
 import com.termux.terminal.TerminalRow;
+import com.termux.terminal.TerminalSession;
+import com.termux.terminal.TerminalSessionClient;
 import com.termux.terminal.TextStyle;
 import com.termux.terminal.WcWidth;
 
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class TerminalHostTest {
 
@@ -188,5 +196,221 @@ public class TerminalHostTest {
         assertEquals(1, m.shift);
         assertEquals(0, m.regionTop);
         assertEquals(19, m.regionBot);
+    }
+
+    private static TerminalEmulator newAltEmulator(int rows, int cols) {
+        TerminalOutput out = new TerminalOutput() {
+            @Override public void write(byte[] data, int offset, int count) {}
+            @Override public void titleChanged(String oldTitle, String newTitle) {}
+            @Override public void onCopyTextToClipboard(String text) {}
+            @Override public void onPasteTextFromClipboard() {}
+            @Override public void onBell() {}
+            @Override public void onColorsChanged() {}
+        };
+        TerminalSessionClient client = new TerminalSessionClient() {
+            @Override public void onTextChanged(TerminalSession s) {}
+            @Override public void onTitleChanged(TerminalSession s) {}
+            @Override public void onSessionFinished(TerminalSession s) {}
+            @Override public void onCopyTextToClipboard(TerminalSession s, String t) {}
+            @Override public void onPasteTextFromClipboard(TerminalSession s) {}
+            @Override public void onBell(TerminalSession s) {}
+            @Override public void onColorsChanged(TerminalSession s) {}
+            @Override public void onTerminalCursorStateChange(boolean st) {}
+            @Override public Integer getTerminalCursorStyle() { return null; }
+            @Override public void logError(String a, String b) {}
+            @Override public void logWarn(String a, String b) {}
+            @Override public void logInfo(String a, String b) {}
+            @Override public void logDebug(String a, String b) {}
+            @Override public void logVerbose(String a, String b) {}
+            @Override public void logStackTraceWithMessage(String a, String b, Exception e) {}
+            @Override public void logStackTrace(String a, Exception e) {}
+        };
+        TerminalEmulator em = new TerminalEmulator(out, cols, rows, 0, 0, 100, client);
+        // Enter alternate screen + SGR mouse mode
+        byte[] enterAlt = "\u001b[?1049h\u001b[?1000h\u001b[?1006h\u001b[?25h".getBytes(StandardCharsets.UTF_8);
+        em.append(enterAlt, enterAlt.length);
+        return em;
+    }
+
+    private static void renderFakeVimScreen(TerminalEmulator em, int startLine, int rows, int cols,
+                                            boolean withSmoothPrefix, boolean withAtAtAt) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\u001b[?25l");
+        for (int r = 0; r < rows - 1; r++) {
+            int ln = startLine + r;
+            String text = "line_" + String.format("%04d", ln) + " struct_field_value_" + (ln * 13);
+            if (text.length() > cols) text = text.substring(0, cols);
+            if (r == 0 && withSmoothPrefix && text.length() >= 6) {
+                text = "<<<" + text.substring(3);
+            }
+            if (r == rows - 2 && withAtAtAt && text.length() >= 8) {
+                text = text.substring(0, text.length() - 3) + "@@@";
+            }
+            sb.append("\u001b[").append(r + 1).append(";1H").append(text).append("\u001b[K");
+        }
+        sb.append("\u001b[").append(rows).append(";1H-- INSERT --   ").append(startLine + 5).append(",14   5%\u001b[K");
+        sb.append("\u001b[6;10H\u001b[?25h");
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        em.append(bytes, bytes.length);
+    }
+
+    @Test
+    public void altSmoothEngineZeroPingPongAndLocked120HzContinuity() {
+        int rows = 34, cols = 38, linePx = 85;
+        TerminalEmulator em = newAltEmulator(rows, cols);
+        int liveTop = 100;
+        renderFakeVimScreen(em, liveTop, rows, cols, false, false);
+
+        TerminalHost.AltSmoothEngine eng = new TerminalHost.AltSmoothEngine();
+        eng.onTouchDown(em);
+
+        long now = 1000L;
+        int reverseClicksDuringDown = 0;
+        int reverseClicksDuringUp = 0;
+        float expectedVisualPx = liveTop * (float) linePx;
+        int pendingVimClicks = 0;
+        long vimReplyAt = Long.MAX_VALUE;
+
+        // 1. Continuous 120Hz drag + fling DOWN for 80 frames (~667ms, ~1600px)
+        for (int f = 0; f < 80; f++) {
+            now += 8L;
+            // Deliver Vim reply with realistic 3ms latency BEFORE draw if due
+            if (pendingVimClicks != 0 && now >= vimReplyAt) {
+                liveTop += pendingVimClicks;
+                pendingVimClicks = 0;
+                vimReplyAt = Long.MAX_VALUE;
+                renderFakeVimScreen(em, liveTop, rows, cols, (liveTop % 3) != 0, (liveTop % 4) == 0);
+                TerminalHost.AltSmoothEngine.ScreenUpdateOutcome out = eng.onScreenUpdated(em, linePx, true, false, now - 5L);
+                assertFalse(out.deferred);
+                if (out.clicksToSend < 0) reverseClicksDuringDown++;
+                if (out.clicksToSend != 0) {
+                    pendingVimClicks += out.clicksToSend;
+                    vimReplyAt = now - 2L;
+                }
+            }
+
+            float dy = (f < 20) ? 14.5f : 26.0f; // slow drag -> fast drag
+            int clicks = eng.advanceScroll(em, dy, linePx, f >= 20, now);
+            if (clicks < 0) reverseClicksDuringDown++;
+            if (clicks != 0) {
+                pendingVimClicks += clicks;
+                vimReplyAt = now + 3L;
+            }
+            expectedVisualPx += dy;
+
+            // After frame 1 initial prefetch arrives, EVERY SINGLE FRAME must match finger to < 0.01px!
+            if (f >= 2) {
+                float actualVisualPx = liveTop * (float) linePx - eng.currentDrawShiftY(linePx);
+                assertEquals("Frame " + f + " stalled or jumped!", expectedVisualPx, actualVisualPx, 0.01f);
+            }
+        }
+        assertEquals("MUST NEVER send UP clicks during DOWN scroll!", 0, reverseClicksDuringDown);
+        assertEquals(1, eng.rowsPerClick);
+
+        // 2. Smoothly reverse direction and scroll UP for 80 frames
+        for (int f = 0; f < 80; f++) {
+            now += 8L;
+            if (pendingVimClicks != 0 && now >= vimReplyAt) {
+                liveTop += pendingVimClicks;
+                pendingVimClicks = 0;
+                vimReplyAt = Long.MAX_VALUE;
+                renderFakeVimScreen(em, liveTop, rows, cols, (liveTop % 3) != 0, (liveTop % 4) == 0);
+                TerminalHost.AltSmoothEngine.ScreenUpdateOutcome out = eng.onScreenUpdated(em, linePx, true, false, now - 5L);
+                assertFalse(out.deferred);
+                if (out.clicksToSend > 0) reverseClicksDuringUp++;
+                if (out.clicksToSend != 0) {
+                    pendingVimClicks += out.clicksToSend;
+                    vimReplyAt = now - 2L;
+                }
+            }
+
+            float dy = -22.0f;
+            int clicks = eng.advanceScroll(em, dy, linePx, true, now);
+            if (clicks > 0) reverseClicksDuringUp++;
+            if (clicks != 0) {
+                pendingVimClicks += clicks;
+                vimReplyAt = now + 3L;
+            }
+            expectedVisualPx += dy;
+            float actualVisualPx = liveTop * (float) linePx - eng.currentDrawShiftY(linePx);
+            assertEquals("Up frame " + f + " stalled or jumped!", expectedVisualPx, actualVisualPx, 0.01f);
+        }
+        assertEquals("MUST NEVER send DOWN clicks during UP scroll!", 0, reverseClicksDuringUp);
+
+        // 3. Release & settle while an in-flight shift arrives mid-settle -> ZERO visual jump!
+        assertTrue(eng.beginSettle(linePx, true, now));
+        float prevVisual = liveTop * (float) linePx - eng.currentDrawShiftY(linePx);
+        for (int step = 1; step <= 14; step++) {
+            now += 8L;
+            if (pendingVimClicks != 0 && now >= vimReplyAt) {
+                liveTop += pendingVimClicks;
+                pendingVimClicks = 0;
+                vimReplyAt = Long.MAX_VALUE;
+                renderFakeVimScreen(em, liveTop, rows, cols, false, false);
+                eng.onScreenUpdated(em, linePx, false, false, now - 4L);
+            }
+            float t = Math.min(1f, (now - eng.settleStartMs) / (float) TerminalHost.AltSmoothEngine.SETTLE_DURATION_MS);
+            float eased = 1f - (1f - t) * (1f - t);
+            int res = eng.stepSettle(now, eased, linePx);
+            float curVisual = liveTop * (float) linePx - eng.currentDrawShiftY(linePx);
+            // Settle must NEVER jump by more than 40px in a single frame
+            assertTrue("Settle jumped: " + prevVisual + " -> " + curVisual, Math.abs(curVisual - prevVisual) < 40f);
+            prevVisual = curVisual;
+            if (res == Integer.MIN_VALUE) break;
+            if (res != 0) {
+                pendingVimClicks += res;
+                vimReplyAt = now + 3L;
+                break;
+            }
+        }
+        // Deliver finishing sync step and verify 0.00px jump when landing at shiftY == 0!
+        float lockedVisualBeforeFinish = liveTop * (float) linePx - eng.currentDrawShiftY(linePx);
+        while (pendingVimClicks != 0) {
+            now += 8L;
+            liveTop += pendingVimClicks;
+            pendingVimClicks = 0;
+            renderFakeVimScreen(em, liveTop, rows, cols, false, false);
+            TerminalHost.AltSmoothEngine.ScreenUpdateOutcome out = eng.onScreenUpdated(em, linePx, false, false, now);
+            if (out.clicksToSend != 0) {
+                pendingVimClicks += out.clicksToSend;
+            }
+        }
+        float lockedVisualAfterFinish = liveTop * (float) linePx - eng.currentDrawShiftY(linePx);
+        assertEquals("Finishing sync step must have 0.00px jump!", lockedVisualBeforeFinish, lockedVisualAfterFinish, 0.01f);
+        assertEquals(0f, eng.shiftY, 0.01f);
+        assertFalse(eng.settlingFinish);
+    }
+
+    @Test
+    public void altSmoothEngineDefersTornMidRedrawFramesAndStripsSmoothMarkers() {
+        int rows = 20, cols = 38, linePx = 80;
+        TerminalEmulator em = newAltEmulator(rows, cols);
+        renderFakeVimScreen(em, 50, rows, cols, false, false);
+
+        TerminalHost.AltSmoothEngine eng = new TerminalHost.AltSmoothEngine();
+        eng.onTouchDown(em);
+        int clicks = eng.advanceScroll(em, 20f, linePx, false, 100L);
+        assertTrue(clicks > 0);
+
+        // Simulate Vim emitting 6-byte hide-cursor chunk (CSI ?25l) + partial half-screen update
+        byte[] halfChunk = "\u001b[?25l\u001b[1;1H<<<e_0051 struct_field_value_663\u001b[K".getBytes(StandardCharsets.UTF_8);
+        em.append(halfChunk, halfChunk.length);
+        assertFalse(em.isCursorEnabled());
+
+        TerminalHost.AltSmoothEngine.ScreenUpdateOutcome deferred = eng.onScreenUpdated(em, linePx, true, false, 102L);
+        assertTrue("Half-frame must be deferred!", deferred.deferred);
+        assertTrue(eng.midRedraw);
+
+        // Now complete the redraw with CSI ?25h and <<< on row 0
+        renderFakeVimScreen(em, 51, rows, cols, true, false);
+        assertTrue(em.isCursorEnabled());
+        TerminalHost.AltSmoothEngine.ScreenUpdateOutcome complete = eng.onScreenUpdated(em, linePx, true, false, 105L);
+        assertFalse(complete.deferred);
+        assertFalse(eng.midRedraw);
+        assertEquals(1, eng.topCount);
+        // cleanLiveTop must hold the original '<<<'-free line_0051 from before the shift!
+        assertNotNull("cleanLiveTop must strip <<< marker!", eng.cleanLiveTop);
+        String cleanText = new String(eng.cleanLiveTop.mText, 0, eng.cleanLiveTop.getSpaceUsed()).trim();
+        assertTrue("Expected clean line_0051, got: " + cleanText, cleanText.startsWith("line_0051"));
     }
 }
