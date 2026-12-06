@@ -85,7 +85,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         }
 
         String baseTitle() {
-            return (debian ? "Debian #" : "终端 #") + id;
+            return (debian ? "Debian #" : "terminal #") + id;
         }
 
         String displayTitle() {
@@ -112,10 +112,12 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private HorizontalScrollView keyBarView;
     private TerminalView view;
     private TerminalHost host;
+    private static final long JUMP_AUTO_HIDE_MS = 1200L;
     private LinearLayout jumpBottomPill;
     private ImageView jumpBottomArrow;
-    private TextView jumpBottomLabel;
+    private boolean jumpScrolledUp;
     private boolean jumpVisible;
+    private final Runnable hideJumpPillTask = () -> setJumpPillVisible(false);
     private boolean ctrl, alt;
     private TextView ctrlKey, altKey;
     private int nightMask;
@@ -301,7 +303,10 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             @Override public void onTap() { showKeyboard(); }
             @Override public void onScaleStep(int delta) { stepTextSize(delta); }
             @Override public void onScrollStateChanged(boolean scrolledUp, int linesFromBottom) {
-                updateJumpPill(scrolledUp, linesFromBottom);
+                updateJumpPill(scrolledUp);
+            }
+            @Override public void onScrollActivityChanged(boolean active, boolean userScrolled) {
+                onJumpScrollActivity(active, userScrolled);
             }
         });
         host.setTextSizePx(Ui.dp(this, textSizeDp));
@@ -365,7 +370,6 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             if (jumpBottomArrow != null) {
                 jumpBottomArrow.setImageTintList(android.content.res.ColorStateList.valueOf(Ui.color(this, R.color.accent)));
             }
-            if (jumpBottomLabel != null) jumpBottomLabel.setTextColor(Ui.color(this, R.color.text));
         }
 
         if (keyBarView != null) {
@@ -508,6 +512,10 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         if (view != null) {
             view.removeCallbacks(restoreKeyboardTask);
             view.removeCallbacks(clearRestoringKeyboard);
+        }
+        if (jumpBottomPill != null) {
+            jumpBottomPill.removeCallbacks(hideJumpPillTask);
+            setJumpPillVisible(false);
         }
         super.onPause();
     }
@@ -668,6 +676,10 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     }
 
     @Override protected void onDestroy() {
+        if (jumpBottomPill != null) {
+            jumpBottomPill.removeCallbacks(hideJumpPillTask);
+            jumpBottomPill.animate().cancel();
+        }
         View decor = getWindow() != null ? getWindow().getDecorView() : null;
         if (decor != null && imeLayoutListener != null) {
             decor.getViewTreeObserver().removeOnGlobalLayoutListener(imeLayoutListener);
@@ -926,19 +938,17 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private LinearLayout buildJumpPill() {
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 14), Ui.dp(this, 7));
+        pill.setGravity(Gravity.CENTER);
+        pill.setContentDescription("回到底部");
         pill.setBackground(Ui.press(this, Ui.round(Ui.color(this, R.color.surface2), Ui.dp(this, 18),
                 Math.max(1, Ui.dp(this, 0.8f)), Themes.alpha(Ui.color(this, R.color.borderStrong), 0.45f)), Ui.dp(this, 18)));
         pill.setElevation(Ui.dp(this, 4));
-        jumpBottomArrow = Ui.icon(this, R.drawable.ic_arrow_down, 15, R.color.accent);
+        jumpBottomArrow = Ui.icon(this, R.drawable.ic_arrow_down, 16, R.color.accent);
         pill.addView(jumpBottomArrow);
-        jumpBottomLabel = Ui.text(this, "回到底部", 12.5f, R.color.text);
-        jumpBottomLabel.setTypeface(Ui.MEDIUM);
-        jumpBottomLabel.setPadding(Ui.dp(this, 5), 0, 0, 0);
-        pill.addView(jumpBottomLabel);
         pill.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            v.removeCallbacks(hideJumpPillTask);
+            setJumpPillVisible(false);
             host.scrollToBottom(true);
         });
         pill.setVisibility(View.GONE);
@@ -948,25 +958,57 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     }
 
     private FrameLayout.LayoutParams jumpPillParams() {
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+        int size = Ui.dp(this, 36);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size, Gravity.BOTTOM | Gravity.END);
         lp.setMargins(0, 0, Ui.dp(this, 10), Ui.dp(this, 12));
         return lp;
     }
 
-    private void updateJumpPill(boolean scrolledUp, int linesFromBottom) {
-        if (jumpBottomPill == null) return;
-        if (scrolledUp) {
-            jumpBottomLabel.setText(linesFromBottom >= 10 ? "回到底部 · " + linesFromBottom + "行" : "回到底部");
+    private void updateJumpPill(boolean scrolledUp) {
+        jumpScrolledUp = scrolledUp;
+        if (!scrolledUp) {
+            if (jumpBottomPill != null) jumpBottomPill.removeCallbacks(hideJumpPillTask);
+            setJumpPillVisible(false);
         }
-        if (scrolledUp == jumpVisible) return;
-        jumpVisible = scrolledUp;
-        jumpBottomPill.animate().cancel();
-        if (scrolledUp) {
-            jumpBottomPill.setVisibility(View.VISIBLE);
-            jumpBottomPill.setTranslationY(Ui.dp(this, 8));
-            jumpBottomPill.animate().alpha(1f).translationY(0f).setDuration(160).start();
+    }
+
+    private void onJumpScrollActivity(boolean active, boolean userScrolled) {
+        if (jumpBottomPill == null) return;
+        if (!jumpScrolledUp) {
+            jumpBottomPill.removeCallbacks(hideJumpPillTask);
+            setJumpPillVisible(false);
+            return;
+        }
+        if (userScrolled) {
+            jumpBottomPill.removeCallbacks(hideJumpPillTask);
+            setJumpPillVisible(true);
+            if (!active) {
+                jumpBottomPill.postDelayed(hideJumpPillTask, JUMP_AUTO_HIDE_MS);
+            }
+        } else if (active) {
+            if (jumpVisible) {
+                jumpBottomPill.removeCallbacks(hideJumpPillTask);
+            }
         } else {
-            jumpBottomPill.animate().alpha(0f).translationY(Ui.dp(this, 8)).setDuration(140)
+            if (jumpVisible) {
+                jumpBottomPill.removeCallbacks(hideJumpPillTask);
+                jumpBottomPill.postDelayed(hideJumpPillTask, JUMP_AUTO_HIDE_MS);
+            }
+        }
+    }
+
+    private void setJumpPillVisible(boolean visible) {
+        if (jumpBottomPill == null || visible == jumpVisible) return;
+        jumpVisible = visible;
+        jumpBottomPill.animate().cancel();
+        if (visible) {
+            if (jumpBottomPill.getVisibility() != View.VISIBLE) {
+                jumpBottomPill.setVisibility(View.VISIBLE);
+                jumpBottomPill.setTranslationY(Ui.dp(this, 8));
+            }
+            jumpBottomPill.animate().alpha(1f).translationY(0f).setDuration(150).start();
+        } else {
+            jumpBottomPill.animate().alpha(0f).translationY(Ui.dp(this, 8)).setDuration(160)
                     .withEndAction(() -> {
                         if (!jumpVisible) jumpBottomPill.setVisibility(View.GONE);
                     }).start();

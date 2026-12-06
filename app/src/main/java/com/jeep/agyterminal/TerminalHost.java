@@ -38,6 +38,7 @@ final class TerminalHost extends FrameLayout {
         void onTap();
         void onScaleStep(int delta);
         void onScrollStateChanged(boolean scrolledUp, int linesFromBottom);
+        void onScrollActivityChanged(boolean active, boolean userScrolled);
     }
 
     /** Result of comparing consecutive alternate-screen snapshots to detect scroll shift & viewport bounds. */
@@ -769,6 +770,9 @@ final class TerminalHost extends FrameLayout {
                 notifyScrollListener();
                 invalidate();
             }
+            if (!touching) {
+                listener.onScrollActivityChanged(false, false);
+            }
             lastScrollAt = SystemClock.uptimeMillis();
             postOnAnimation(fadeTick);
         }
@@ -1062,6 +1066,9 @@ final class TerminalHost extends FrameLayout {
             scaling = false;
             multiTouch = false;
             scaleAccum = 1f;
+            if (isMainScrolledUp()) {
+                listener.onScrollActivityChanged(true, false);
+            }
             if (isAltOrMouseMode(em)) {
                 alt.onTouchDown(em);
             }
@@ -1076,6 +1083,9 @@ final class TerminalHost extends FrameLayout {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 ignoreUntilUp = false;
                 touching = false;
+                if (!flinging && !altFlinging) {
+                    listener.onScrollActivityChanged(false, false);
+                }
             }
             return true;
         } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -1109,9 +1119,12 @@ final class TerminalHost extends FrameLayout {
                 setScrollYPx(0f, false);
             }
             lastDragDown = false;
-            if (!flinging && !altFlinging && scrollBarAlpha > 0f) {
-                lastScrollAt = SystemClock.uptimeMillis();
-                postDelayed(fadeTick, SCROLLBAR_HOLD_MS);
+            if (!flinging && !altFlinging) {
+                listener.onScrollActivityChanged(false, false);
+                if (scrollBarAlpha > 0f) {
+                    lastScrollAt = SystemClock.uptimeMillis();
+                    postDelayed(fadeTick, SCROLLBAR_HOLD_MS);
+                }
             }
         }
         return true;
@@ -1902,6 +1915,7 @@ final class TerminalHost extends FrameLayout {
         scroller.startScroll(0, start, 0, -start, 220);
         animatingToBottom = true;
         flinging = true;
+        notifyScrollListener();
         removeCallbacks(flingTick);
         postOnAnimation(flingTick);
     }
@@ -2134,12 +2148,19 @@ final class TerminalHost extends FrameLayout {
             if (!touching && !flinging) postDelayed(fadeTick, SCROLLBAR_HOLD_MS);
         }
         notifyScrollListener();
+        if (showBar && isMainScrolledUp()) {
+            listener.onScrollActivityChanged(touching || flinging, true);
+        }
         invalidate();
+    }
+
+    private boolean isMainScrolledUp() {
+        return !followBottom && !animatingToBottom && scrollY < -lineSpacing() * 0.35f;
     }
 
     private void notifyScrollListener() {
         int linePx = lineSpacing();
-        boolean up = !followBottom && !animatingToBottom && scrollY < -linePx * 0.35f;
+        boolean up = isMainScrolledUp();
         int lines = Math.max(0, Math.round(-scrollY / linePx));
         if (up != lastReportedUp || (up && lines != lastReportedLines)) {
             lastReportedUp = up;
