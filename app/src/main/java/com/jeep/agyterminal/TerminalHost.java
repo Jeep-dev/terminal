@@ -692,9 +692,13 @@ final class TerminalHost extends FrameLayout {
     private int altLastFlingY;
     private int mouseScrollCol = 1;
     private int mouseScrollRow = 1;
-    private int lastSelCursorRow = -1;
-    private int lastSelCursorCol = -1;
     private boolean touching;
+    private boolean pendingLongPress;
+    private float pendingLongPressX;
+    private float pendingLongPressY;
+    private int pendingLongPressDir;
+    private int pendingLongPressRemaining;
+    private final Runnable pendingLongPressFallback = this::completePendingLongPress;
     private boolean lastReportedUp;
     private int lastReportedLines = -1;
     private int lastKnownRows = -1;
@@ -929,27 +933,29 @@ final class TerminalHost extends FrameLayout {
                 if (scaling || multiTouch) return;
                 TerminalEmulator em = view.mEmulator;
                 if (em == null) return;
+                cancelPendingLongPress();
                 if (view.isSelectingText()) {
                     forceStopTextSelection();
+                    invalidate();
                 }
                 cancelScrollAnim();
                 if (isAltOrMouseMode(em)) {
-                    snapAltToRestBeforeTap();
+                    int linePx = lineSpacing();
+                    float drawShiftY = alt.currentDrawShiftY(linePx);
+                    int send = alt.snapToRestBeforeTap(linePx);
+                    if (send != 0) {
+                        sendAltScrollSteps(send);
+                        invalidate();
+                        float fracResidual = drawShiftY + send * (float) linePx;
+                        schedulePendingLongPress(e.getX(), e.getY() - fracResidual, send);
+                        return;
+                    }
+                    invalidate();
+                    tryStartTextSelectionAt(e.getX(), e.getY() - drawShiftY);
+                    return;
                 }
                 float oldShiftY = currentShiftY();
-                float adjustedY = e.getY() - oldShiftY;
-                MotionEvent adjusted = MotionEvent.obtain(e);
-                adjusted.setLocation(e.getX(), Math.max(0f, Math.min(Math.max(0, view.getHeight() - 1), adjustedY)));
-                ignoreUntilUp = true;
-                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                view.startTextSelectionMode(adjusted);
-                adjusted.recycle();
-                hookSelectionHandles();
-                if (em.isMouseTrackingActive()) {
-                    syncMouseCursorToTap(e);
-                }
-                syncCurrentSelectionHandles();
-                invalidate();
+                tryStartTextSelectionAt(e.getX(), e.getY() - oldShiftY);
             }
 
             @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float distanceX, float distanceY) {
@@ -1050,6 +1056,7 @@ final class TerminalHost extends FrameLayout {
 
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            cancelPendingLongPress();
             stoppedFlingOnDown = flinging || altFlinging;
             ignoreUntilUp = false;
             touching = true;
@@ -1525,17 +1532,101 @@ final class TerminalHost extends FrameLayout {
         return true;
     }
 
-    private void syncMouseCursorToTap(MotionEvent e) {
+    private void schedulePendingLongPress(float x, float y, int sendSteps) {
+        pendingLongPress = true;
+        pendingLongPressX = x;
+        pendingLongPressY = y;
+        pendingLongPressDir = Integer.signum(sendSteps);
+        pendingLongPressRemaining = Math.abs(sendSteps);
+        ignoreUntilUp = true;
+        removeCallbacks(pendingLongPressFallback);
+        postDelayed(pendingLongPressFallback, 120L);
+    }
+
+    private void cancelPendingLongPress() {
+        if (!pendingLongPress) return;
+        pendingLongPress = false;
+        pendingLongPressRemaining = 0;
+        pendingLongPressDir = 0;
+        removeCallbacks(pendingLongPressFallback);
+    }
+
+    private void completePendingLongPress() {
+        if (!pendingLongPress) return;
+        float x = pendingLongPressX;
+        float y = pendingLongPressY;
+        cancelPendingLongPress();
+        tryStartTextSelectionAt(x, y);
+    }
+
+    private boolean tryStartTextSelectionAt(float x, float adjustedY) {
         TerminalEmulator em = view.mEmulator;
-        if (em == null || view.mRenderer == null || !em.isMouseTrackingActive()) return;
-        int[] colAndRow = view.getColumnAndRow(e, false);
-        if (colAndRow == null || colAndRow.length < 2) return;
-        int col = Math.max(1, Math.min(em.mColumns, colAndRow[0] + 1));
-        int row = Math.max(1, Math.min(em.mRows, colAndRow[1] + 1));
-        lastSelCursorRow = row;
-        lastSelCursorCol = col;
-        em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col, row, true);
-        em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col, row, false);
+        if (em == null || view.mRenderer == null) return false;
+        float fontWidth = view.mRenderer.getFontWidth();
+        int linePx = lineSpacing();
+        if (fontWidth <= 0f || linePx <= 0) return false;
+
+        int topOff = cachedTopOffset;
+        if (x < 0f || adjustedY < topOff) return false;
+
+        int col = (int) Math.floor(x / fontWidth);
+        int visualRow = (int) Math.floor((adjustedY - topOff) / (double) linePx);
+        if (col < 0 || col >= em.mColumns) return false;
+
+        boolean altBuf = em.isAlternateBufferActive();
+        int topRow = altBuf ? 0 : view.getTopRow();
+        int bufRow = topRow + visualRow;
+        if (altBuf && (visualRow < 0 || visualRow >= em.mRows)) return false;
+        if (!hasSelectableTextAt(em.getScreen(), em.mRows, em.mColumns, bufRow, col)) {
+            return false;
+        }
+
+        // Pin synthetic event to the exact center of the validated cell so Termux's
+        // getColumnAndRow(event, true) resolves to the identical (col, bufRow).
+        float cellCenterX = (col + 0.5f) * fontWidth;
+        float cellCenterY = topOff + (visualRow + 0.5f) * linePx;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent synthetic = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cellCenterX, cellCenterY, 0);
+        ignoreUntilUp = true;
+        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        view.startTextSelectionMode(synthetic);
+        synthetic.recycle();
+        hookSelectionHandles();
+        syncCurrentSelectionHandles();
+        invalidate();
+        return true;
+    }
+
+    /**
+     * Returns true iff the exact terminal cell {@code (externalRow, col)} contains a visible
+     * non-whitespace glyph (including either half of a wide CJK/emoji glyph). Returns false for
+     * blank/unwritten cells, spaces, or out-of-bounds coordinates.
+     */
+    static boolean hasSelectableTextAt(TerminalBuffer screen, int screenRows, int cols,
+                                       int externalRow, int col) {
+        if (screen == null || screenRows <= 0 || cols <= 0) return false;
+        if (col < 0 || col >= cols) return false;
+        int minRow = -screen.getActiveTranscriptRows();
+        if (externalRow < minRow || externalRow >= screenRows) return false;
+
+        int internalRow = screen.externalToInternalRow(externalRow);
+        TerminalRow row = screen.allocateFullLineIfNecessary(internalRow);
+        if (row == null) return false;
+        char[] text = row.mText;
+        int used = row.getSpaceUsed();
+        int curCol = 0;
+        int i = 0;
+        while (i < used && curCol <= col) {
+            int cp = Character.codePointAt(text, i, used);
+            i += Character.charCount(cp);
+            int w = WcWidth.width(cp);
+            if (w <= 0) continue;
+            if (col >= curCol && col < curCol + w) {
+                return cp != 0 && cp != ' ' && !Character.isWhitespace(cp) && !Character.isSpaceChar(cp);
+            }
+            curCol += w;
+        }
+        return false;
     }
 
     /**
@@ -1646,8 +1737,6 @@ final class TerminalHost extends FrameLayout {
             }
         }
         view.stopTextSelectionMode();
-        lastSelCursorRow = -1;
-        lastSelCursorCol = -1;
     }
 
     private void hookSelectionHandles() {
@@ -1679,30 +1768,10 @@ final class TerminalHost extends FrameLayout {
                     notifyScrollListener();
                 }
             }
-            if (em != null && em.isMouseTrackingActive()) {
-                syncMouseCursorToSelectionHandle(isStart);
-            }
             syncCurrentSelectionHandles();
             invalidate();
             return handled;
         });
-    }
-
-    private void syncMouseCursorToSelectionHandle(boolean isStart) {
-        TerminalEmulator em = view.mEmulator;
-        if (em == null || !em.isMouseTrackingActive() || !view.isSelectingText()) return;
-        readSelectionSelectors(selCoords);
-        int row = isStart ? selCoords[0] : selCoords[1];
-        int col = isStart ? selCoords[2] : selCoords[3];
-        if (row < 0 || col < 0) return;
-        int col1 = Math.max(1, Math.min(em.mColumns, col + 1));
-        int row1 = Math.max(1, Math.min(em.mRows, row + 1));
-        if (row1 != lastSelCursorRow || col1 != lastSelCursorCol) {
-            lastSelCursorRow = row1;
-            lastSelCursorCol = col1;
-            em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col1, row1, true);
-            em.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, col1, row1, false);
-        }
     }
 
     private void syncCurrentSelectionHandles() {
@@ -1826,6 +1895,24 @@ final class TerminalHost extends FrameLayout {
             applyTopRow(0, false);
             notifyScrollListener();
 
+            if (pendingLongPress) {
+                if (alt.expectsCursor && !em.isCursorEnabled()) {
+                    return;
+                }
+                AltScrollMatch m = detectScrollShift(
+                        alt.prevRows, em.getScreen(), em.mRows, em.mColumns, pendingLongPressDir);
+                alt.capturePrevSnapshot(em);
+                view.onScreenUpdated();
+                invalidate();
+                if (m != null && Integer.signum(m.shift) == pendingLongPressDir) {
+                    pendingLongPressRemaining -= Math.abs(m.shift);
+                    if (pendingLongPressRemaining <= 0) {
+                        completePendingLongPress();
+                    }
+                }
+                return;
+            }
+
             int linePx = lineSpacing();
             AltSmoothEngine.ScreenUpdateOutcome outcome = alt.onScreenUpdated(
                     em, linePx, touching, altFlinging, SystemClock.uptimeMillis());
@@ -1857,6 +1944,7 @@ final class TerminalHost extends FrameLayout {
         if (alt.regionValid || alt.topCount > 0 || alt.botCount > 0 || Math.abs(alt.shiftY) > 0.01f) {
             resetAltSmoothState();
         }
+        cancelPendingLongPress();
         if (animatingToBottom) {
             setScrollYPx(scrollY, false);
             return;
@@ -2193,6 +2281,7 @@ final class TerminalHost extends FrameLayout {
     }
 
     @Override protected void onDetachedFromWindow() {
+        cancelPendingLongPress();
         cancelScrollAnim();
         resetAltSmoothState();
         touching = false;
