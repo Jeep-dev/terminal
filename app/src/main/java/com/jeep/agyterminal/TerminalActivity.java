@@ -70,6 +70,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         final boolean debian;
         int taskId = -1;
         TerminalSession session;
+        String pidFile;
         TerminalActivity shown;
         boolean starting;
         String shellTitle;
@@ -431,13 +432,16 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private void startSession(WindowSlot targetSlot, String hintBase, int hintUid) {
         targetSlot.starting = true;
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        String pidFile = userland.newSessionPidFile(targetSlot.id);
+        int ownerPid = android.os.Process.myPid();
+        targetSlot.pidFile = pidFile;
         new Thread(() -> {
             List<String> cmd;
             try {
                 RootUserland.Target target = userland.resolve(hintBase, hintUid);
                 cmd = targetSlot.debian
-                        ? userland.command(target, "/bin/bash", "-lc", DEBIAN_SHELL_CMD)
-                        : userland.command(target, "/bin/bash", "-l");
+                        ? userland.watchedCommand(target, ownerPid, pidFile, "/bin/bash", "-lc", DEBIAN_SHELL_CMD)
+                        : userland.watchedCommand(target, ownerPid, pidFile, "/bin/bash", "-l");
             } catch (IOException e) {
                 main.post(() -> {
                     targetSlot.starting = false;
@@ -586,25 +590,30 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         }
     }
 
-    private static void terminateSession(TerminalSession s) {
+    private static void terminateSession(TerminalSession s, String pidFile) {
         if (s == null) return;
         s.updateTerminalSessionClient(AWAY);
         int pid = s.getPid();
         s.finishIfRunning();
-        if (pid > 0 && s.isRunning()) {
+        boolean hasPidFile = pidFile != null && !pidFile.isEmpty();
+        if (hasPidFile || (pid > 0 && s.isRunning())) {
             Thread killer = new Thread(() -> {
-                String p = String.valueOf(pid);
-                RootUserland.suCapture(
-                        "kill -1 -" + p + " " + p + " 2>/dev/null; "
-                        + "kill -15 -" + p + " " + p + " 2>/dev/null; "
-                        + "for i in 1 2 3 4 5 6 7 8 9 10; do "
-                        + "  [ -d /proc/" + p + " ] || exit 0; "
-                        + "  sleep 0.1 2>/dev/null || { sleep 1; break; }; "
-                        + "done; "
-                        + "[ -d /proc/" + p + " ] && kill -9 -" + p + " " + p + " 2>/dev/null; "
-                        + "true", 5);
+                if (hasPidFile) {
+                    RootUserland.suCapture(RootUserland.buildKillByPidFileScript(pidFile), 6);
+                }
+                if (pid > 0 && s.isRunning()) {
+                    String p = String.valueOf(pid);
+                    RootUserland.suCapture(
+                            "kill -1 -" + p + " " + p + " 2>/dev/null; "
+                            + "kill -15 -" + p + " " + p + " 2>/dev/null; "
+                            + "for i in 1 2 3 4 5 6 7 8 9 10; do "
+                            + "  [ -d /proc/" + p + " ] || exit 0; "
+                            + "  sleep 0.1 2>/dev/null || { sleep 1; break; }; "
+                            + "done; "
+                            + "[ -d /proc/" + p + " ] && kill -9 -" + p + " " + p + " 2>/dev/null; "
+                            + "true", 5);
+                }
             }, "terminal-kill-" + pid);
-            killer.setDaemon(true);
             killer.start();
         }
     }
@@ -612,11 +621,13 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private void closeCurrentWindow() {
         if (slot != null) {
             TerminalSession s = slot.session;
+            String pf = slot.pidFile;
             slot.session = null;
+            slot.pidFile = null;
             slot.shown = null;
             SLOTS.remove(slot.id);
             if (lastActiveWindowId == slot.id) lastActiveWindowId = -1;
-            terminateSession(s);
+            terminateSession(s, pf);
         }
         finishAndRemoveTask();
     }
@@ -693,10 +704,12 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             }
             if (isFinishing() && !isChangingConfigurations() && (wasOwner || slot.shown == null)) {
                 TerminalSession s = slot.session;
+                String pf = slot.pidFile;
                 slot.session = null;
+                slot.pidFile = null;
                 SLOTS.remove(slot.id);
                 if (lastActiveWindowId == slot.id) lastActiveWindowId = -1;
-                terminateSession(s);
+                terminateSession(s, pf);
             }
         }
         super.onDestroy();
@@ -711,6 +724,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
                 WindowSlot w = it.next().getValue();
                 if (w.session == s) {
                     w.session = null;
+                    w.pidFile = null;
                     if (lastActiveWindowId == w.id) lastActiveWindowId = -1;
                     it.remove();
                     break;
