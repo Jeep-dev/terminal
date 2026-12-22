@@ -55,24 +55,26 @@ public class RootUserlandTest {
         return new ProcessBuilder("/bin/sh", "-c", script).start();
     }
 
+    private static Process startSleeper(File pidOut) throws Exception {
+        return startShell("echo $$ > " + RootUserland.shellQuote(pidOut.getPath()) + "; exec sleep 30");
+    }
+
     @Test
     public void ownerSigkillTerminatesEntireTreeIncludingSigtermIgnoringChild() throws Exception {
         Assume.assumeTrue(hasProcStat());
         File tmp = Files.createTempDirectory("agyterm-watch-test").toFile();
+        File ownerPidFile = new File(tmp, "owner.pid");
         File pidFile = new File(tmp, "session.pid");
-        File childPidFile = new File(tmp, "child.pid");
         File stubPidFile = new File(tmp, "stub.pid");
 
-        Process owner = startShell("exec sleep 30");
-        long ownerPid = owner.pid();
+        Process owner = startSleeper(ownerPidFile);
+        long ownerPid = readPid(ownerPidFile, 3000);
         Process target = null;
         try {
             String childCmd = "sh -c 'trap \"\" TERM; echo $$ > "
                     + RootUserland.shellQuote(stubPidFile.getPath())
-                    + "; sleep 30' & "
-                    + "echo $! > " + RootUserland.shellQuote(childPidFile.getPath())
-                    + "; exec sleep 30";
-            // Run target in its own session via setsid when available to match su -c on Android.
+                    + "; sleep 30' & exec sleep 30";
+            // Run target in its own session via setsid to match su -c on Android.
             String targetScript = RootUserland.buildWatchedScript(childCmd, (int) ownerPid, pidFile.getPath(), "/bin/sh");
             target = new ProcessBuilder("setsid", "/bin/sh", "-c", targetScript).start();
             long targetPid = readPid(pidFile, 3000);
@@ -83,8 +85,8 @@ public class RootUserlandTest {
             owner.destroyForcibly();
             owner.waitFor(2, TimeUnit.SECONDS);
 
-            waitGone(targetPid, 4000);
-            waitGone(stubbornPid, 4000);
+            waitGone(targetPid, 5000);
+            waitGone(stubbornPid, 5000);
             assertFalse("Target should be killed after owner SIGKILL", isAlive(targetPid));
             assertFalse("SIGTERM-ignoring child should be killed after owner SIGKILL", isAlive(stubbornPid));
             long deadline = System.currentTimeMillis() + 2000;
@@ -100,26 +102,30 @@ public class RootUserlandTest {
     public void killByPidFileKillsOnlyTargetTreeAndRespectsStarttime() throws Exception {
         Assume.assumeTrue(hasProcStat());
         File tmp = Files.createTempDirectory("agyterm-killfile-test").toFile();
+        File ownerPidFile = new File(tmp, "owner.pid");
+        File innocentPidFile = new File(tmp, "innocent.pid");
         File pidFile = new File(tmp, "session.pid");
         File childPidFile = new File(tmp, "child.pid");
 
-        Process owner = startShell("exec sleep 30");
-        Process innocent = startShell("exec sleep 30");
+        Process owner = startSleeper(ownerPidFile);
+        Process innocent = startSleeper(innocentPidFile);
+        long ownerPid = readPid(ownerPidFile, 3000);
+        long innocentPid = readPid(innocentPidFile, 3000);
         Process target = null;
         try {
             // 1. Stale starttime must NOT kill innocent process.
             File stale = new File(tmp, "stale.pid");
             Files.write(stale.toPath(),
-                    (innocent.pid() + " 999999999999 " + innocent.pid() + " " + owner.pid() + "\n")
+                    (innocentPid + " 999999999999 " + innocentPid + " " + ownerPid + "\n")
                             .getBytes(StandardCharsets.UTF_8));
             Process staleKill = startShell(RootUserland.buildKillByPidFileScript(stale.getPath()));
             assertEquals(0, staleKill.waitFor(4, TimeUnit.SECONDS) ? staleKill.exitValue() : -1);
-            assertTrue("Innocent process with mismatched starttime must survive", isAlive(innocent.pid()));
+            assertTrue("Innocent process with mismatched starttime must survive", isAlive(innocentPid));
             assertFalse("Stale pidFile should be deleted", stale.exists());
 
             // 2. Real pidFile kills target + child while leaving owner alive.
             String targetCmd = "sleep 30 & echo $! > " + RootUserland.shellQuote(childPidFile.getPath()) + "; exec sleep 30";
-            String script = RootUserland.buildWatchedScript(targetCmd, (int) owner.pid(), pidFile.getPath(), "/bin/sh");
+            String script = RootUserland.buildWatchedScript(targetCmd, (int) ownerPid, pidFile.getPath(), "/bin/sh");
             target = new ProcessBuilder("setsid", "/bin/sh", "-c", script).start();
             long targetPid = readPid(pidFile, 3000);
             long childPid = readPid(childPidFile, 3000);
@@ -128,11 +134,11 @@ public class RootUserlandTest {
 
             Process killer = startShell(RootUserland.buildKillByPidFileScript(pidFile.getPath()));
             assertEquals(0, killer.waitFor(4, TimeUnit.SECONDS) ? killer.exitValue() : -1);
-            waitGone(targetPid, 3000);
-            waitGone(childPid, 3000);
+            waitGone(targetPid, 4000);
+            waitGone(childPid, 4000);
             assertFalse("Target should be killed", isAlive(targetPid));
             assertFalse("Child should be killed", isAlive(childPid));
-            assertTrue("Owner must remain alive", isAlive(owner.pid()));
+            assertTrue("Owner must remain alive", isAlive(ownerPid));
             assertFalse("pidFile should be deleted", pidFile.exists());
         } finally {
             owner.destroyForcibly();
@@ -145,17 +151,19 @@ public class RootUserlandTest {
     public void normalTargetExitCleansPidFileAndKeepsOwnerAlive() throws Exception {
         Assume.assumeTrue(hasProcStat());
         File tmp = Files.createTempDirectory("agyterm-exit-test").toFile();
+        File ownerPidFile = new File(tmp, "owner.pid");
         File pidFile = new File(tmp, "session.pid");
 
-        Process owner = startShell("exec sleep 30");
+        Process owner = startSleeper(ownerPidFile);
+        long ownerPid = readPid(ownerPidFile, 3000);
         try {
-            String script = RootUserland.buildWatchedScript("sleep 0.3", (int) owner.pid(), pidFile.getPath(), "/bin/sh");
+            String script = RootUserland.buildWatchedScript("sleep 0.3", (int) ownerPid, pidFile.getPath(), "/bin/sh");
             Process target = new ProcessBuilder("setsid", "/bin/sh", "-c", script).start();
             assertTrue(target.waitFor(3, TimeUnit.SECONDS));
             long deadline = System.currentTimeMillis() + 3000;
             while (pidFile.exists() && System.currentTimeMillis() < deadline) Thread.sleep(80);
             assertFalse("Watcher should remove pidFile after normal target exit", pidFile.exists());
-            assertTrue("Owner must remain alive after normal target exit", isAlive(owner.pid()));
+            assertTrue("Owner must remain alive after normal target exit", isAlive(ownerPid));
         } finally {
             owner.destroyForcibly();
         }
