@@ -168,4 +168,21 @@ public class RootUserlandTest {
             owner.destroyForcibly();
         }
     }
+
+    @Test
+    public void mountNamespaceHelpersRefuseHostAndBaseNamespace() throws Exception {
+        Assume.assumeTrue(hasProcStat());
+        String script = RootUserland.killTreeHelpersForTest()
+                + "HOST_NS=$(readlink /proc/1/ns/mnt 2>/dev/null || true)\n"
+                + "BASE_NS=$(readlink /proc/self/ns/mnt 2>/dev/null || true)\n"
+                + "if capture_chroot_ns \"$$\" \"$HOST_NS\" \"$BASE_NS\"; then exit 11; fi\n"
+                + "if capture_chroot_ns 1 \"$HOST_NS\" \"$BASE_NS\"; then exit 12; fi\n"
+                + "reap_mount_ns \"\" \"$HOST_NS\" \"$BASE_NS\" \"$$\" 0\n"
+                + "reap_mount_ns \"$HOST_NS\" \"$HOST_NS\" \"$BASE_NS\" \"$$\" 0\n"
+                + "reap_mount_ns \"$BASE_NS\" \"$HOST_NS\" \"$BASE_NS\" \"$$\" 0\n"
+                + "echo OK\n";
+        Process p = startShell(script);
+        assertTrue(p.waitFor(4, TimeUnit.SECONDS));
+        assertEquals(0, p.exitValue());
+    }
 }
