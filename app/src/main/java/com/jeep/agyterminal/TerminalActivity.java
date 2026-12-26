@@ -12,17 +12,25 @@ import android.content.pm.ShortcutManager;
 import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
 import android.graphics.drawable.InsetDrawable;
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -144,6 +152,9 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private TextView ctrlKey, altKey;
     private int nightMask;
     private boolean resumed;
+    private boolean hardwareKeyboard;
+    private InputManager inputManager;
+    private InputManager.InputDeviceListener inputDeviceListener;
     private boolean restoringKeyboard;
     private ViewTreeObserver.OnGlobalLayoutListener imeLayoutListener;
     private final Runnable clearRestoringKeyboard = () -> restoringKeyboard = false;
@@ -365,6 +376,8 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
 
         setContentView(rootLayout);
         installImeStateTracker();
+        installHardwareKeyboardTracker();
+        refreshHardwareKeyboardMode(getResources().getConfiguration(), true);
 
         slot.shown = this;
         if (slot.session != null && slot.session.isRunning()) {
@@ -383,6 +396,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             nightMask = now;
             if (Themes.mode(this) == 0) restyle();
         }
+        refreshHardwareKeyboardMode(newConfig, true);
     }
 
     /** Applies updated theme colors live without restarting the Activity or losing any running shell. */
@@ -422,6 +436,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
                 keyBarView.post(() -> keyBarView.scrollTo(scrollX, 0));
             }
         }
+        applyHardwareKeyboardMode();
         updateTaskDescription();
     }
 
@@ -585,6 +600,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             slot.session.updateTerminalSessionClient(this);
             attach();
         }
+        refreshHardwareKeyboardMode(getResources().getConfiguration(), true);
         scheduleKeyboardRestore();
     }
 
@@ -606,8 +622,127 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            applyHardwareKeyboardMode();
             scheduleKeyboardRestore();
         }
+    }
+
+    private void installHardwareKeyboardTracker() {
+        inputManager = getSystemService(InputManager.class);
+        if (inputManager == null) return;
+        inputDeviceListener = new InputManager.InputDeviceListener() {
+            @Override public void onInputDeviceAdded(int deviceId) {
+                refreshHardwareKeyboardMode(getResources().getConfiguration(), false);
+            }
+            @Override public void onInputDeviceRemoved(int deviceId) {
+                refreshHardwareKeyboardMode(getResources().getConfiguration(), false);
+            }
+            @Override public void onInputDeviceChanged(int deviceId) {
+                refreshHardwareKeyboardMode(getResources().getConfiguration(), false);
+            }
+        };
+        inputManager.registerInputDeviceListener(inputDeviceListener, new Handler(Looper.getMainLooper()));
+    }
+
+    private static boolean hasExternalKeyboard(Configuration cfg) {
+        if (cfg != null
+                && cfg.keyboard == Configuration.KEYBOARD_QWERTY
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) {
+            return true;
+        }
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice dev = InputDevice.getDevice(id);
+            if (dev == null || dev.isVirtual()) continue;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !dev.isExternal()) continue;
+            if ((dev.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                    && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void refreshHardwareKeyboardMode(Configuration cfg, boolean force) {
+        boolean detected = hasExternalKeyboard(cfg);
+        if (!force && detected == hardwareKeyboard) return;
+        hardwareKeyboard = detected;
+        applyHardwareKeyboardMode();
+    }
+
+    private void applyHardwareKeyboardMode() {
+        Window w = getWindow();
+        if (w == null || rootLayout == null) return;
+
+        if (dividerView != null) dividerView.setVisibility(hardwareKeyboard ? View.GONE : View.VISIBLE);
+        if (keyBarView != null) keyBarView.setVisibility(hardwareKeyboard ? View.GONE : View.VISIBLE);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = w.getAttributes();
+            int targetCutout = hardwareKeyboard
+                    ? (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                            : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES)
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            if (lp.layoutInDisplayCutoutMode != targetCutout) {
+                lp.layoutInDisplayCutoutMode = targetCutout;
+                w.setAttributes(lp);
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            w.setDecorFitsSystemWindows(!hardwareKeyboard);
+            WindowInsetsController ctrl = w.getInsetsController();
+            if (ctrl != null) {
+                if (hardwareKeyboard) {
+                    ctrl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                } else {
+                    ctrl.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                }
+            }
+        } else {
+            View decor = w.getDecorView();
+            int fsFlags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+            int flags = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(hardwareKeyboard ? (flags | fsFlags) : (flags & ~fsFlags));
+        }
+
+        if (!hardwareKeyboard) {
+            Themes.window(w, this);
+        } else if (view != null) {
+            if (slot != null) slot.keyboardOpen = false;
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm != null && view.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+            }
+        }
+
+        updateStagePadding(w.getDecorView() != null ? w.getDecorView().getRootWindowInsets() : null);
+    }
+
+    private void updateStagePadding(WindowInsets insets) {
+        if (stageLayout == null) return;
+        if (!hardwareKeyboard) {
+            stageLayout.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), 0);
+            return;
+        }
+        int padH = Ui.dp(this, 4);
+        int left = padH, top = 0, right = padH, bottom = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && insets != null) {
+            DisplayCutout cutout = insets.getDisplayCutout();
+            if (cutout != null) {
+                left = Math.max(left, cutout.getSafeInsetLeft());
+                top = Math.max(top, cutout.getSafeInsetTop());
+                right = Math.max(right, cutout.getSafeInsetRight());
+                bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+            }
+        }
+        stageLayout.setPadding(left, top, right, bottom);
     }
 
     private void installImeStateTracker() {
@@ -615,14 +750,14 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         if (decor == null) return;
         imeLayoutListener = this::syncImeStateNow;
         decor.getViewTreeObserver().addOnGlobalLayoutListener(imeLayoutListener);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            decor.setOnApplyWindowInsetsListener((v, insets) -> {
-                if (resumed && hasWindowFocus() && !restoringKeyboard && slot != null) {
-                    slot.keyboardOpen = insets.isVisible(WindowInsets.Type.ime());
-                }
-                return v.onApplyWindowInsets(insets);
-            });
-        }
+        decor.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && resumed && hasWindowFocus() && !restoringKeyboard && slot != null && !hardwareKeyboard) {
+                slot.keyboardOpen = insets.isVisible(WindowInsets.Type.ime());
+            }
+            updateStagePadding(insets);
+            return v.onApplyWindowInsets(insets);
+        });
     }
 
     private void syncImeStateNow() {
@@ -638,7 +773,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     }
 
     private void scheduleKeyboardRestore() {
-        if (slot == null || !slot.keyboardOpen || view == null || !resumed) return;
+        if (hardwareKeyboard || slot == null || !slot.keyboardOpen || view == null || !resumed) return;
         restoringKeyboard = true;
         view.removeCallbacks(restoreKeyboardTask);
         view.removeCallbacks(clearRestoringKeyboard);
@@ -763,6 +898,10 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         if (jumpBottomPill != null) {
             jumpBottomPill.removeCallbacks(hideJumpPillTask);
             jumpBottomPill.animate().cancel();
+        }
+        if (inputManager != null && inputDeviceListener != null) {
+            inputManager.unregisterInputDeviceListener(inputDeviceListener);
+            inputDeviceListener = null;
         }
         View decor = getWindow() != null ? getWindow().getDecorView() : null;
         if (decor != null && imeLayoutListener != null) {
@@ -1147,6 +1286,10 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     }
 
     private void showKeyboardInternal(boolean userInitiated) {
+        if (hardwareKeyboard) {
+            if (view != null) view.requestFocus();
+            return;
+        }
         if (slot != null && userInitiated) slot.keyboardOpen = true;
         if (view != null) {
             restoringKeyboard = true;
@@ -1208,6 +1351,36 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     @Override public boolean isTerminalViewSelected() { return true; }
     @Override public void copyModeChanged(boolean copyMode) {}
     @Override public boolean onKeyDown(int keyCode, KeyEvent e, TerminalSession s) {
+        if (e != null && e.isCtrlPressed()) {
+            if (e.isShiftPressed()) {
+                if (keyCode == KeyEvent.KEYCODE_N) {
+                    openNewWindow(this, Mode.HOST);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_W) {
+                    closeCurrentWindow();
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_T) {
+                    openThemeSheet();
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_V) {
+                    if (host != null && host.isScrolledUp()) host.resetToBottom();
+                    paste();
+                    return true;
+                }
+            } else {
+                if (keyCode == KeyEvent.KEYCODE_EQUALS || keyCode == KeyEvent.KEYCODE_PLUS) {
+                    stepTextSize(1);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_MINUS) {
+                    stepTextSize(-1);
+                    return true;
+                }
+            }
+        }
         if (!KeyEvent.isModifierKey(keyCode)
                 && (e == null || !e.isSystem())
                 && keyCode != KeyEvent.KEYCODE_BACK
