@@ -83,9 +83,6 @@ final class Themes {
     private static int mode;
     private static boolean black;
     private static final SparseIntArray overLight = new SparseIntArray(), overDark = new SparseIntArray();
-    private static Context lightRes, darkRes;
-    private static Context cachedLightCtx, cachedDarkCtx;
-    private static String cachedKey;
 
     private Themes() {}
 
@@ -138,26 +135,17 @@ final class Themes {
 
     static void set(Context c, String id) {
         prefs(c).edit().putString("palette", id).putBoolean("m3Migrated", true).apply();
-        invalidate();
         load(c);
     }
 
     static void setMode(Context c, int m) {
         prefs(c).edit().putInt("darkMode", Math.max(0, Math.min(MODES.length - 1, m))).apply();
-        invalidate();
         load(c);
     }
 
     static void setPureBlack(Context c, boolean on) {
         prefs(c).edit().putBoolean("pureBlack", on).apply();
-        invalidate();
         load(c);
-    }
-
-    private static void invalidate() {
-        cachedLightCtx = null;
-        cachedDarkCtx = null;
-        cachedKey = null;
     }
 
     private static void migrate(SharedPreferences p) {
@@ -200,19 +188,10 @@ final class Themes {
         for (Theme x : ALL) if (x.id.equals(id)) t = x;
         mode = Math.max(0, Math.min(MODES.length - 1, p.getInt("darkMode", 0)));
         black = p.getBoolean("pureBlack", false);
-        if (lightRes == null) {
-            lightRes = night(c, false);
-            darkRes = night(c, true);
-        }
         theme = t;
-        String key = t.id + "|" + black;
-        if (!key.equals(cachedKey)) {
-            cachedKey = key;
-            cachedLightCtx = buildThemedContext(c.getApplicationContext(), t, false, false);
-            cachedDarkCtx = buildThemedContext(c.getApplicationContext(), t, true, black);
-            extractColors(overLight, cachedLightCtx, false, false);
-            extractColors(overDark, cachedDarkCtx, true, black);
-        }
+        Context app = c.getApplicationContext();
+        extractColors(overLight, buildThemedContext(app, t, false, false), false, false);
+        extractColors(overDark, buildThemedContext(app, t, true, black), true, black);
     }
 
     private static Context buildThemedContext(Context appCtx, Theme t, boolean isDark, boolean pureBlack) {
@@ -396,7 +375,7 @@ final class Themes {
         SparseIntArray over = d ? overDark : overLight;
         int i = over.indexOfKey(id);
         if (i >= 0) return over.valueAt(i);
-        return (mode == 0 ? c : d ? darkRes : lightRes).getColor(id);
+        return (mode == 0 ? c : night(c, d)).getColor(id);
     }
 
     static boolean dark(Context c) {

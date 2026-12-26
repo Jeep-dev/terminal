@@ -2,6 +2,7 @@ package com.jeep.agyterminal;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 
 import java.io.ByteArrayOutputStream;
@@ -9,20 +10,25 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Connects the standalone Terminal app to Antigravity's root Debian chroot via {@code su}.
- * Automatically resolves the active Antigravity userland (local or release) and caches it.
+ * Manages root shell sessions (Android host shell by default, plus optional Debian chroot
+ * and DroidSpaces Arch container entry) with race-free process-tree and mount-namespace cleanup.
  */
 final class RootUserland {
     private static final String HOST_PATH =
-            "/system/bin:/system/xbin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin";
+            "/data/local/bin:/data/local/Droidspaces/bin:/system/bin:/system/xbin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin";
     private static final String CHROOT_EXEC = "chroot-exec.sh";
     private static final String PREF_BASE = "userland_base";
     private static final String PREF_UID = "userland_uid";
+    private static final String HOST_SHRC = "/data/local/bin/host-shrc";
+    private static final String ARCH_SCRIPT = "/data/local/bin/arch";
+    private static final String DEB_SCRIPT = "/data/local/bin/deb";
     private static final AtomicLong SESSION_SEQ = new AtomicLong(1L);
 
     /** Pure POSIX sh helpers (zero forks while watching; works in Android mksh, dash, and bash). */
@@ -43,7 +49,8 @@ final class RootUserland {
             + "collect_tree() {\n"
             + "  _ct_root=\"$1\"; _ct_rstart=\"$2\"; _ct_rsid=\"$3\"; _ct_self=\"$4\"; _ct_owner=\"$5\"\n"
             + "  _ct_q=\"\"; _ct_seen=\" \"; TREE_PAIRS=\"\"\n"
-            + "  if read_stat \"$_ct_root\" && [ \"$RS_START\" = \"$_ct_rstart\" ]; then\n"
+            + "  if read_stat \"$_ct_root\"; then\n"
+            + "    [ \"$RS_START\" = \"$_ct_rstart\" ] || return 0\n"
             + "    _ct_q=\"$_ct_root\"; _ct_seen=\" $_ct_root \"; TREE_PAIRS=\"$_ct_root:$RS_START\"\n"
             + "  fi\n"
             + "  _ct_all=\"\"\n"
@@ -62,6 +69,7 @@ final class RootUserland {
             + "      fi\n"
             + "    fi\n"
             + "  done\n"
+            + "  if read_stat \"$_ct_root\" && [ \"$RS_START\" != \"$_ct_rstart\" ]; then TREE_PAIRS=\"\"; return 0; fi\n"
             + "  while [ -n \"$_ct_q\" ]; do\n"
             + "    _ct_next=\"\"\n"
             + "    for _ct_cur in $_ct_q; do\n"
@@ -137,6 +145,7 @@ final class RootUserland {
             + "  _rm_ns=\"$1\"; _rm_host=\"$2\"; _rm_base=\"$3\"; _rm_self=\"$4\"; _rm_owner=\"$5\"\n"
             + "  [ -n \"$_rm_ns\" ] && [ -n \"$_rm_host\" ] && [ -n \"$_rm_base\" ] || return 0\n"
             + "  [ \"$_rm_ns\" != \"$_rm_host\" ] && [ \"$_rm_ns\" != \"$_rm_base\" ] || return 0\n"
+            + "  [ \"$(readlink /proc/$$/fd/9 2>/dev/null)\" = \"$_rm_ns\" ] || return 0\n"
             + "  _rm_strag=\"\"\n"
             + "  for _rm_d in /proc/[0-9]*; do\n"
             + "    _rm_p=\"${_rm_d#/proc/}\"\n"
@@ -144,56 +153,69 @@ final class RootUserland {
             + "    [ \"$_rm_p\" = \"$_rm_self\" ] && continue\n"
             + "    [ \"$_rm_p\" = \"$_rm_owner\" ] && continue\n"
             + "    [ \"$_rm_p\" = \"$PPID\" ] && continue\n"
-            + "    _rm_pns=$(readlink \"$_rm_d/ns/mnt\" 2>/dev/null || true)\n"
-            + "    [ -n \"$_rm_pns\" ] && [ \"$_rm_pns\" = \"$_rm_ns\" ] || continue\n"
+            + "    [ \"$_rm_d/ns/mnt\" -ef \"/proc/$$/fd/9\" ] || continue\n"
             + "    _rm_strag=\"$_rm_strag $_rm_p\"\n"
             + "  done\n"
-            + "  [ -n \"$_rm_strag\" ] || return 0\n"
-            + "  for _rm_p in $_rm_strag; do kill -15 \"$_rm_p\" 2>/dev/null || true; done\n"
+            + "  for _rm_p in $_rm_strag; do\n"
+            + "    [ \"/proc/$_rm_p/ns/mnt\" -ef \"/proc/$$/fd/9\" ] && kill -15 \"$_rm_p\" 2>/dev/null || true\n"
+            + "  done\n"
             + "  _rm_i=0\n"
             + "  while [ \"$_rm_i\" -lt 15 ] && [ -n \"$_rm_strag\" ]; do\n"
             + "    _rm_left=\"\"\n"
             + "    for _rm_p in $_rm_strag; do\n"
-            + "      _rm_pns=$(readlink \"/proc/$_rm_p/ns/mnt\" 2>/dev/null || true)\n"
-            + "      if [ -n \"$_rm_pns\" ] && [ \"$_rm_pns\" = \"$_rm_ns\" ]; then _rm_left=\"$_rm_left $_rm_p\"; fi\n"
+            + "      if [ \"/proc/$_rm_p/ns/mnt\" -ef \"/proc/$$/fd/9\" ]; then _rm_left=\"$_rm_left $_rm_p\"; fi\n"
             + "    done\n"
             + "    _rm_strag=\"$_rm_left\"\n"
             + "    [ -z \"$_rm_strag\" ] && break\n"
             + "    sleep 0.1 2>/dev/null || sleep 1\n"
             + "    _rm_i=$((_rm_i + 1))\n"
             + "  done\n"
-            + "  for _rm_p in $_rm_strag; do kill -9 \"$_rm_p\" 2>/dev/null || true; done\n"
+            + "  for _rm_p in $_rm_strag; do\n"
+            + "    [ \"/proc/$_rm_p/ns/mnt\" -ef \"/proc/$$/fd/9\" ] && kill -9 \"$_rm_p\" 2>/dev/null || true\n"
+            + "  done\n"
             + "}\n";
 
-    static String killTreeHelpersForTest() { return KILL_TREE_HELPERS; }
+    private static final String SESSION_CLEANUP =
+            KILL_TREE_HELPERS
+            + "HOST_NS=$(readlink /proc/1/ns/mnt 2>/dev/null || true)\n"
+            + "BASE_NS=$(readlink /proc/self/ns/mnt 2>/dev/null || true)\n"
+            + "target_alive() {\n"
+            + "  read_stat \"$TARGET_PID\" && [ \"$RS_START\" = \"$TARGET_START\" ] && [ \"$RS_STATE\" != Z ]\n"
+            + "}\n"
+            + "owner_alive() {\n"
+            + "  read_stat \"$OWNER_PID\" && [ \"$RS_START\" = \"$OWNER_START\" ] && [ \"$RS_STATE\" != Z ]\n"
+            + "}\n"
+            + "cleanup_tree() {\n"
+            + "  terminate_tree \"$TARGET_PID\" \"$TARGET_START\" \"$TARGET_SID\" \"$$\" \"$OWNER_PID\"\n"
+            + "}\n"
+            + "cleanup_in_ns() {\n"
+            + "  [ \"$(readlink /proc/$$/fd/9 2>/dev/null)\" = \"$CAPTURED_NS\" ] && target_alive || return 1\n"
+            + "  if [ \"$1\" = watch ]; then\n"
+            + "    while target_alive && owner_alive; do sleep 1; done\n"
+            + "  fi\n"
+            + "  cleanup_tree\n"
+            + "  reap_mount_ns \"$CAPTURED_NS\" \"$HOST_NS\" \"$BASE_NS\" \"$$\" \"$OWNER_PID\"\n"
+            + "  return 0\n"
+            + "}\n"
+            + "cleanup_session() {\n"
+            + "  while target_alive; do\n"
+            + "    if capture_chroot_ns \"$TARGET_PID\" \"$HOST_NS\" \"$BASE_NS\"; then\n"
+            + "      cleanup_in_ns \"$1\" 9<\"/proc/$TARGET_PID/ns/mnt\" && return 0\n"
+            + "    fi\n"
+            + "    [ \"$1\" = watch ] && owner_alive || break\n"
+            + "    sleep 1\n"
+            + "  done\n"
+            + "  cleanup_tree\n"
+            + "}\n";
 
     private static final String WATCHER_SCRIPT =
             "trap '' HUP INT QUIT TERM\n"
             + "OWNER_PID=\"$1\"; OWNER_START=\"$2\"; TARGET_PID=\"$3\"; TARGET_START=\"$4\"; TARGET_SID=\"$5\"; PIDFILE=\"$6\"\n"
-            + "WATCH_PID=\"$$\"\n"
-            + KILL_TREE_HELPERS
-            + "HOST_NS=$(readlink /proc/1/ns/mnt 2>/dev/null || true)\n"
-            + "BASE_NS=$(readlink /proc/self/ns/mnt 2>/dev/null || true)\n"
-            + "TARGET_NS=\"\"\n"
-            + "while :; do\n"
-            + "  if ! read_stat \"$TARGET_PID\" || [ \"$RS_START\" != \"$TARGET_START\" ]; then\n"
-            + "    [ -n \"$PIDFILE\" ] && rm -f \"$PIDFILE\" 2>/dev/null || true\n"
-            + "    exit 0\n"
-            + "  fi\n"
-            + "  if [ -z \"$TARGET_NS\" ] && capture_chroot_ns \"$TARGET_PID\" \"$HOST_NS\" \"$BASE_NS\"; then\n"
-            + "    TARGET_NS=\"$CAPTURED_NS\"\n"
-            + "  fi\n"
-            + "  if ! read_stat \"$OWNER_PID\" || [ \"$RS_START\" != \"$OWNER_START\" ]; then\n"
-            + "    if [ -z \"$TARGET_NS\" ] && capture_chroot_ns \"$TARGET_PID\" \"$HOST_NS\" \"$BASE_NS\"; then\n"
-            + "      TARGET_NS=\"$CAPTURED_NS\"\n"
-            + "    fi\n"
-            + "    terminate_tree \"$TARGET_PID\" \"$TARGET_START\" \"$TARGET_SID\" \"$WATCH_PID\" \"$OWNER_PID\"\n"
-            + "    reap_mount_ns \"$TARGET_NS\" \"$HOST_NS\" \"$BASE_NS\" \"$WATCH_PID\" \"$OWNER_PID\"\n"
-            + "    [ -n \"$PIDFILE\" ] && rm -f \"$PIDFILE\" 2>/dev/null || true\n"
-            + "    exit 0\n"
-            + "  fi\n"
-            + "  sleep 1\n"
-            + "done\n";
+            + SESSION_CLEANUP
+            + "cleanup_session watch\n"
+            + "[ -n \"$PIDFILE\" ] && rm -f \"$PIDFILE\" 2>/dev/null || true\n";
+
+    static String killTreeHelpersForTest() { return KILL_TREE_HELPERS; }
 
     static final class Target {
         final String base;
@@ -215,12 +237,39 @@ final class RootUserland {
         this.context = context.getApplicationContext();
     }
 
-    void rememberHint(String hintBase, int hintUid) {
-        if (hintBase == null || hintBase.trim().isEmpty()) return;
-        SharedPreferences.Editor ed = context.getSharedPreferences("app", Context.MODE_PRIVATE).edit();
-        ed.putString(PREF_BASE, hintBase.trim());
-        if (hintUid > 0) ed.putInt(PREF_UID, hintUid);
-        ed.apply();
+    private LinkedHashMap<String, Target> installedTargets() {
+        LinkedHashMap<String, Target> installed = new LinkedHashMap<>();
+        String[] pkgs = {
+                "com.jeep.antigravity.local",
+                "com.jeep.antigravity",
+                "com.jeep.codex",
+                "com.jeep.codex.local"
+        };
+        for (String pkg : pkgs) {
+            try {
+                ApplicationInfo info = context.getPackageManager().getApplicationInfo(pkg, 0);
+                if (info.dataDir != null && info.uid > 0) {
+                    String base = new File(info.dataDir, "files").getPath();
+                    installed.put(base, new Target(base, info.uid));
+                }
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
+        }
+        return installed;
+    }
+
+    void rememberHint(String hintBase) {
+        if (hintBase == null) return;
+        Target target = installedTargets().get(hintBase.trim());
+        if (target != null) saveTarget(target);
+    }
+
+    private void saveTarget(Target target) {
+        context.getSharedPreferences("app", Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_BASE, target.base)
+                .putInt(PREF_UID, target.ownerUid)
+                .apply();
     }
 
     String workingDir() {
@@ -230,67 +279,90 @@ final class RootUserland {
     }
 
     String[] env() {
-        return new String[]{"PATH=" + HOST_PATH, "HOME=" + workingDir()};
+        return new String[]{
+                "PATH=" + HOST_PATH,
+                "HOME=/data/local/tmp",
+                "TERM=xterm-256color"
+        };
     }
 
-    Target resolve(String hintBase, int hintUid) throws IOException {
+    static String buildProbe(LinkedHashMap<String, Target> installed, String hint, String saved) {
+        LinkedHashSet<Target> candidates = new LinkedHashSet<>();
+        if (hint != null && installed.containsKey(hint.trim())) {
+            candidates.add(installed.get(hint.trim()));
+        }
+        if (installed.containsKey(saved)) {
+            candidates.add(installed.get(saved));
+        }
+        candidates.addAll(installed.values());
+        StringBuilder probe = new StringBuilder();
+        for (Target candidate : candidates) {
+            String q = shellQuote(candidate.base);
+            probe.append("if [ -f ").append(q).append("/").append(CHROOT_EXEC)
+                    .append(" ] && [ -x ").append(q).append("/rootfs/bin/bash ]")
+                    .append(" && [ -x ").append(q).append("/rootfs/usr/bin/env ]; then ")
+                    .append("printf '%s\\n' ").append(q).append("; exit 0; fi; ");
+        }
+        return probe.append("exit 1").toString();
+    }
+
+    void requireRoot() throws IOException {
         if (!hasRoot()) {
             throw new IOException("未获得 Root 权限：请在 SukiSU / KernelSU 中授予「terminal」Root 权限");
         }
-        SharedPreferences p = context.getSharedPreferences("app", Context.MODE_PRIVATE);
-        LinkedHashSet<String> candidates = new LinkedHashSet<>();
-        if (hintBase != null && !hintBase.trim().isEmpty()) candidates.add(hintBase.trim());
-        String saved = p.getString(PREF_BASE, "");
-        if (!saved.isEmpty()) candidates.add(saved);
-        candidates.add("/data/user/0/com.jeep.antigravity.local/files");
-        candidates.add("/data/user/0/com.jeep.antigravity/files");
-
-        StringBuilder probe = new StringBuilder();
-        for (String c : candidates) {
-            String q = shellQuote(c);
-            probe.append("if [ -f ").append(q).append("/").append(CHROOT_EXEC)
-                    .append(" ] && [ -d ").append(q).append("/rootfs/bin ]; then ")
-                    .append("echo ").append(q).append("; exit 0; fi; ");
-        }
-        probe.append("exit 1");
-
-        String found = suCapture(probe.toString(), 6);
-        if (found == null || found.trim().isEmpty()) {
-            throw new IOException("未找到 Antigravity 运行环境：请先打开 Antigravity 完成初始化");
-        }
-        String base = found.trim();
-        int uid = resolveOwnerUid(base, hintBase, hintUid, p.getInt(PREF_UID, -1));
-        p.edit().putString(PREF_BASE, base).putInt(PREF_UID, uid).apply();
-        return new Target(base, uid);
     }
 
-    private int resolveOwnerUid(String base, String hintBase, int hintUid, int savedUid) {
-        if (hintUid > 0 && base.equals(hintBase)) return hintUid;
-        String pkg = null;
-        if (base.contains("/com.jeep.antigravity.local/")) pkg = "com.jeep.antigravity.local";
-        else if (base.contains("/com.jeep.antigravity/")) pkg = "com.jeep.antigravity";
-        if (pkg != null) {
-            try {
-                return context.getPackageManager().getApplicationInfo(pkg, 0).uid;
-            } catch (PackageManager.NameNotFoundException ignored) {
-                // Fall through to stat / fallback uid.
-            }
+    Target resolve(String hintBase) throws IOException {
+        requireRoot();
+        LinkedHashMap<String, Target> installed = installedTargets();
+        SharedPreferences p = context.getSharedPreferences("app", Context.MODE_PRIVATE);
+        String probe = buildProbe(installed, hintBase, p.getString(PREF_BASE, ""));
+        String found = suCapture(probe, 6);
+        Target target = found == null ? null : installed.get(found.trim());
+        if (target == null) {
+            throw new IOException("未找到可用的 Debian 环境：请先在 Antigravity 或 Codex 中完成初始化");
         }
-        String statUid = suCapture("stat -c '%u' " + shellQuote(base) + " 2>/dev/null", 4);
-        if (statUid != null) {
-            try {
-                int parsed = Integer.parseInt(statUid.trim());
-                if (parsed > 0) return parsed;
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        return savedUid > 0 ? savedUid : android.os.Process.myUid();
+        saveTarget(target);
+        return target;
     }
 
     String newSessionPidFile(int slotId) {
         File dir = new File(workingDir(), ".pids");
         if (!dir.exists()) dir.mkdirs();
         return new File(dir, "term-" + slotId + "-" + System.nanoTime() + "-" + SESSION_SEQ.getAndIncrement() + ".pid").getPath();
+    }
+
+    /** Launches an interactive Android host root shell with /data/local/bin in PATH (deb / arch commands ready). */
+    List<String> hostShellCommand(int ownerPid, String pidFile) {
+        String inner = "export PATH=" + shellQuote(HOST_PATH)
+                + " HOME=/data/local/tmp TERM=xterm-256color"
+                + " ENV=" + shellQuote(HOST_SHRC) + "\n"
+                + "cd /data/local/tmp 2>/dev/null || cd /\n"
+                + "exec /system/bin/sh -i";
+        return wrapSuWatched(inner, ownerPid, pidFile);
+    }
+
+    /** Launches into the Debian chroot, preferring user-editable /data/local/bin/deb if present. */
+    List<String> debianShellCommand(String hintBase, int ownerPid, String pidFile) throws IOException {
+        requireRoot();
+        String hasScript = suCapture("[ -x " + shellQuote(DEB_SCRIPT) + " ] && echo ok", 3);
+        if (hasScript != null && "ok".equals(hasScript.trim())) {
+            String inner = "export PATH=" + shellQuote(HOST_PATH)
+                    + " HOME=/data/local/tmp TERM=xterm-256color\n"
+                    + "exec " + shellQuote(DEB_SCRIPT);
+            return wrapSuWatched(inner, ownerPid, pidFile);
+        }
+        Target target = resolve(hintBase);
+        return watchedCommand(target, ownerPid, pidFile, "/bin/bash", "-l");
+    }
+
+    /** Launches directly into the DroidSpaces Arch container (auto-starting it if stopped). */
+    List<String> archShellCommand(int ownerPid, String pidFile) {
+        String inner = "export PATH=" + shellQuote(HOST_PATH)
+                + " HOME=/data/local/tmp TERM=xterm-256color\n"
+                + "if [ -x " + shellQuote(ARCH_SCRIPT) + " ]; then exec " + shellQuote(ARCH_SCRIPT) + "; "
+                + "else exec /data/local/Droidspaces/bin/droidspaces --name=arch enter; fi";
+        return wrapSuWatched(inner, ownerPid, pidFile);
     }
 
     List<String> command(Target target, String... args) {
@@ -306,9 +378,13 @@ final class RootUserland {
                 .append(' ')
                 .append(target.ownerUid);
         for (String a : args) inner.append(' ').append(shellQuote(a));
+        return wrapSuWatched("exec " + inner, ownerPid, pidFile);
+    }
+
+    private List<String> wrapSuWatched(String execBody, int ownerPid, String pidFile) {
         String body = ownerPid > 1
-                ? buildWatchedScript(inner.toString(), ownerPid, pidFile, "/system/bin/sh")
-                : "exec " + inner;
+                ? buildWatchedBlock(execBody, ownerPid, pidFile, "/system/bin/sh")
+                : execBody;
         List<String> c = new ArrayList<>(3);
         c.add("/system/bin/sh");
         c.add("-c");
@@ -321,6 +397,10 @@ final class RootUserland {
      * root process tree (session + descendants) whenever {@code ownerPid} exits or its starttime changes.
      */
     static String buildWatchedScript(String targetCmd, int ownerPid, String pidFile, String shellBin) {
+        return buildWatchedBlock("exec " + targetCmd, ownerPid, pidFile, shellBin);
+    }
+
+    private static String buildWatchedBlock(String execBlock, int ownerPid, String pidFile, String shellBin) {
         String sh = shellQuote(shellBin);
         String pf = shellQuote(pidFile != null ? pidFile : "");
         return "read_stat() {\n"
@@ -352,7 +432,7 @@ final class RootUserland {
                 + "  ( $SETSID " + sh + " -c " + shellQuote(WATCHER_SCRIPT)
                 + " _ \"$OPID\" \"$OSTART\" \"$TPID\" \"$TSTART\" \"$TSID\" \"$PF\" </dev/null >/dev/null 2>&1 & )\n"
                 + "fi\n"
-                + "exec " + targetCmd;
+                + execBlock;
     }
 
     /** Kills the exact root session tree recorded in {@code pidFile} (safe against PID reuse). */
@@ -360,19 +440,13 @@ final class RootUserland {
         String pf = shellQuote(pidFile);
         return "PF=" + pf + "\n"
                 + "[ -r \"$PF\" ] || exit 0\n"
-                + "read -r TPID TSTART TSID OPID < \"$PF\" 2>/dev/null || exit 0\n"
+                + "read -r TARGET_PID TARGET_START TARGET_SID OWNER_PID < \"$PF\" 2>/dev/null || exit 0\n"
                 + "rm -f \"$PF\" 2>/dev/null || true\n"
-                + "[ -n \"$TPID\" ] && [ -n \"$TSTART\" ] || exit 0\n"
-                + KILL_TREE_HELPERS
-                + "HOST_NS=$(readlink /proc/1/ns/mnt 2>/dev/null || true)\n"
-                + "BASE_NS=$(readlink /proc/self/ns/mnt 2>/dev/null || true)\n"
-                + "TARGET_NS=\"\"\n"
-                + "if read_stat \"$TPID\" && [ \"$RS_START\" = \"$TSTART\" ] && capture_chroot_ns \"$TPID\" \"$HOST_NS\" \"$BASE_NS\"; then\n"
-                + "  TARGET_NS=\"$CAPTURED_NS\"\n"
-                + "fi\n"
-                + "terminate_tree \"$TPID\" \"$TSTART\" \"${TSID:-0}\" \"$$\" \"${OPID:-0}\"\n"
-                + "reap_mount_ns \"$TARGET_NS\" \"$HOST_NS\" \"$BASE_NS\" \"$$\" \"${OPID:-0}\"\n"
-                + "true";
+                + "[ \"$TARGET_PID\" -gt 1 ] 2>/dev/null && [ -n \"$TARGET_START\" ] || exit 0\n"
+                + SESSION_CLEANUP
+                + "target_alive && [ \"$RS_SID\" = \"$TARGET_SID\" ] || exit 0\n"
+                + "cleanup_session now\n"
+                + "true\n";
     }
 
     static boolean hasRoot() {
@@ -407,7 +481,7 @@ final class RootUserland {
             }, "su-capture");
             reader.setDaemon(true);
             reader.start();
-            if (!p.waitFor(secs + 2L, java.util.concurrent.TimeUnit.SECONDS)) {
+            if (!p.waitFor(secs + 2L, TimeUnit.SECONDS)) {
                 closeQuietly(p);
                 p.destroyForcibly();
                 return null;

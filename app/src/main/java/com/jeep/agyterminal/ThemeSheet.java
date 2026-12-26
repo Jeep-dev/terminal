@@ -32,7 +32,7 @@ final class ThemeSheet {
     static void show(Activity activity, Runnable onChanged) {
         BottomSheetDialog dialog = new BottomSheetDialog(Themes.ctx(activity), Themes.sheetStyle(activity));
         FrameLayout container = new FrameLayout(activity);
-        buildContent(activity, dialog, container, onChanged);
+        buildContent(activity, dialog, container, onChanged, 0);
         dialog.setContentView(container, new ViewGroup.LayoutParams(-1, -2));
         dialog.setOnShowListener(di -> {
             FrameLayout sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
@@ -57,7 +57,7 @@ final class ThemeSheet {
         d.setSystemUiVisibility(Themes.dark(a) ? (flags & ~lightNav) : (flags | lightNav));
     }
 
-    private static void buildContent(Activity a, BottomSheetDialog dialog, FrameLayout container, Runnable onChanged) {
+    private static void buildContent(Activity a, BottomSheetDialog dialog, FrameLayout container, Runnable onChanged, int scrollY) {
         container.removeAllViews();
         int dp16 = Ui.dp(a, 16);
         int dp20 = Ui.dp(a, 20);
@@ -86,6 +86,7 @@ final class ThemeSheet {
         title.setTypeface(Ui.MEDIUM);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         ImageView close = Ui.iconButton(a, R.drawable.ic_x, 36, 18, R.color.text2);
+        close.setContentDescription("关闭");
         close.setOnClickListener(v -> dialog.dismiss());
         header.addView(close);
         root.addView(header, Ui.fill());
@@ -113,7 +114,7 @@ final class ThemeSheet {
             View cell = swatch(a, t, t.id.equals(now), dark, () -> {
                 Themes.set(a, t.id);
                 onChanged.run();
-                buildContent(a, dialog, container, onChanged);
+                buildContent(a, dialog, container, onChanged, scroll.getScrollY());
                 styleWindow(dialog.getWindow(), a);
             });
             row.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
@@ -169,7 +170,7 @@ final class ThemeSheet {
                 if (m == Themes.mode(a)) return;
                 Themes.setMode(a, m);
                 onChanged.run();
-                buildContent(a, dialog, container, onChanged);
+                buildContent(a, dialog, container, onChanged, scroll.getScrollY());
                 styleWindow(dialog.getWindow(), a);
             });
             seg.addView(pill, new LinearLayout.LayoutParams(0, -2, 1));
@@ -206,8 +207,8 @@ final class ThemeSheet {
             onChanged.run();
             if (Themes.dark(a)) {
                 v.postDelayed(() -> {
-                    if (dialog.isShowing()) {
-                        buildContent(a, dialog, container, onChanged);
+                    if (dialog.isShowing() && v.isAttachedToWindow()) {
+                        buildContent(a, dialog, container, onChanged, scroll.getScrollY());
                         styleWindow(dialog.getWindow(), a);
                     }
                 }, 180);
@@ -220,6 +221,14 @@ final class ThemeSheet {
         root.addView(scroll, Ui.fill());
 
         container.addView(root, new FrameLayout.LayoutParams(-1, -2));
+        if (scrollY > 0) {
+            scroll.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v, int l, int t, int r, int b, int oldL, int oldT, int oldR, int oldB) {
+                    v.removeOnLayoutChangeListener(this);
+                    v.scrollTo(0, scrollY);
+                }
+            });
+        }
     }
 
     private static View swatch(Activity a, Themes.Theme t, boolean chosen, boolean dark, Runnable onPick) {

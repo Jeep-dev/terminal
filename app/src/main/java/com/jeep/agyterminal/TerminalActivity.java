@@ -47,8 +47,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Standalone multi-window root Debian terminal app with Material 3 theming (ported from Antigravity),
- * 120Hz sub-pixel smooth scrolling, and Patched Vim 120Hz support.
+ * Standalone multi-window Android root terminal app with Material 3 theming, 120Hz sub-pixel
+ * main-buffer smooth scrolling, and quick container entry (Debian chroot / DroidSpaces Arch).
  */
 public final class TerminalActivity extends AppCompatActivity implements TerminalSessionClient, TerminalViewClient {
     public static final String ACTION_OPEN_TERMINAL = "com.jeep.agyterminal.action.OPEN_TERMINAL";
@@ -58,16 +58,37 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private static final String ACTION_NEW_WINDOW = "com.jeep.agyterminal.action.NEW_TERMINAL_WINDOW";
     private static final String ACTION_SHORTCUT_NEW = "com.jeep.agyterminal.action.SHORTCUT_NEW_TERMINAL";
     private static final String ACTION_SHORTCUT_DEBIAN = "com.jeep.agyterminal.action.SHORTCUT_NEW_DEBIAN";
+    private static final String ACTION_SHORTCUT_ARCH = "com.jeep.agyterminal.action.SHORTCUT_NEW_ARCH";
     private static final String EXTRA_WINDOW_ID = "window_id";
     private static final String EXTRA_DEBIAN = "debian";
+    private static final String EXTRA_MODE = "mode";
     private static final String STATE_WINDOW_ID = "terminal_window_id";
     private static final String STATE_DEBIAN = "terminal_debian";
-    private static final String DEBIAN_SHELL_CMD =
-            "if [ -x /usr/local/bin/deb ]; then exec /usr/local/bin/deb; else exec /bin/bash -l; fi";
+    private static final String STATE_MODE = "terminal_mode";
+
+    enum Mode {
+        HOST("host", "terminal #"),
+        DEBIAN("debian", "Debian #"),
+        ARCH("arch", "Arch #");
+
+        final String key;
+        final String titlePrefix;
+
+        Mode(String key, String titlePrefix) {
+            this.key = key;
+            this.titlePrefix = titlePrefix;
+        }
+
+        static Mode fromKey(String key) {
+            if (DEBIAN.key.equals(key)) return DEBIAN;
+            if (ARCH.key.equals(key)) return ARCH;
+            return HOST;
+        }
+    }
 
     private static final class WindowSlot {
         final int id;
-        final boolean debian;
+        final Mode mode;
         int taskId = -1;
         TerminalSession session;
         String pidFile;
@@ -76,9 +97,9 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         String shellTitle;
         boolean keyboardOpen;
 
-        WindowSlot(int id, boolean debian) {
+        WindowSlot(int id, Mode mode) {
             this.id = id;
-            this.debian = debian;
+            this.mode = mode != null ? mode : Mode.HOST;
         }
 
         boolean alive() {
@@ -86,7 +107,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         }
 
         String baseTitle() {
-            return (debian ? "Debian #" : "terminal #") + id;
+            return mode.titlePrefix + id;
         }
 
         String displayTitle() {
@@ -103,7 +124,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     private static final LinkedHashMap<Integer, WindowSlot> SLOTS = new LinkedHashMap<>();
     private static int nextWindowId = 1;
     private static int lastActiveWindowId = -1;
-    private static int textSizeDp = 12;
+    private int textSizeDp = 12;
 
     private WindowSlot slot;
     private RootUserland userland;
@@ -152,7 +173,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
                     .build();
 
             Intent debIntent = new Intent(ACTION_SHORTCUT_DEBIAN, null, context, TerminalActivity.class);
-            debIntent.putExtra(EXTRA_DEBIAN, true);
+            debIntent.putExtra(EXTRA_MODE, Mode.DEBIAN.key);
             debIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT
                     | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
                     | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -165,18 +186,32 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
                     .setRank(1)
                     .build();
 
-            sm.setDynamicShortcuts(Arrays.asList(sNew, sDeb));
+            Intent archIntent = new Intent(ACTION_SHORTCUT_ARCH, null, context, TerminalActivity.class);
+            archIntent.putExtra(EXTRA_MODE, Mode.ARCH.key);
+            archIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            ShortcutInfo sArch = new ShortcutInfo.Builder(context, "terminal_arch")
+                    .setActivity(terminalComponent)
+                    .setShortLabel("新建 Arch")
+                    .setLongLabel("新建 Arch 容器终端")
+                    .setIcon(Icon.createWithResource(context, R.drawable.ic_shortcut_terminal_arch))
+                    .setIntent(archIntent)
+                    .setRank(2)
+                    .build();
+
+            sm.setDynamicShortcuts(Arrays.asList(sNew, sDeb, sArch));
         } catch (Throwable ignored) {
         }
     }
 
     /** Launches a brand-new independent terminal card in Recents. */
-    static void openNewWindow(Context context, boolean debian) {
+    static void openNewWindow(Context context, Mode mode) {
         pruneDeadSlots();
-        WindowSlot created = createSlot(debian);
+        WindowSlot created = createSlot(mode);
         Intent intent = new Intent(ACTION_NEW_WINDOW, windowUri(created.id), context, TerminalActivity.class);
         intent.putExtra(EXTRA_WINDOW_ID, created.id);
-        intent.putExtra(EXTRA_DEBIAN, debian);
+        intent.putExtra(EXTRA_MODE, created.mode.key);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT
                 | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
                 | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -187,9 +222,16 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         return Uri.parse("agy-terminal://window/" + id);
     }
 
-    private static WindowSlot createSlot(boolean debian) {
-        int id = nextWindowId++;
-        WindowSlot s = new WindowSlot(id, debian);
+    private static int allocateWindowId() {
+        while (nextWindowId == Integer.MAX_VALUE || SLOTS.containsKey(nextWindowId)) {
+            nextWindowId = (nextWindowId == Integer.MAX_VALUE) ? 1 : (nextWindowId + 1);
+        }
+        return nextWindowId++;
+    }
+
+    private static WindowSlot createSlot(Mode mode) {
+        int id = allocateWindowId();
+        WindowSlot s = new WindowSlot(id, mode);
         SLOTS.put(id, s);
         return s;
     }
@@ -235,7 +277,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         if (target.alive()) {
             Intent intent = new Intent(ACTION_NEW_WINDOW, windowUri(target.id), context, TerminalActivity.class);
             intent.putExtra(EXTRA_WINDOW_ID, target.id);
-            intent.putExtra(EXTRA_DEBIAN, target.debian);
+            intent.putExtra(EXTRA_MODE, target.mode.key);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
             return true;
@@ -266,14 +308,13 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
 
         userland = new RootUserland(this);
         Intent launchIntent = getIntent();
-        if (launchIntent != null) {
-            userland.rememberHint(
-                    launchIntent.getStringExtra(EXTRA_USERLAND_BASE),
-                    launchIntent.getIntExtra(EXTRA_OWNER_UID, -1));
-        }
+        String hintBase = launchIntent != null ? launchIntent.getStringExtra(EXTRA_USERLAND_BASE) : null;
 
         pruneDeadSlots();
         slot = resolveSlot(state, launchIntent);
+        if (state == null && (slot == null || slot.alive())) {
+            userland.rememberHint(hintBase);
+        }
         if (slot == null) {
             finishAndRemoveTask();
             overridePendingTransition(0, 0);
@@ -332,9 +373,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             return;
         }
         if (slot.starting) return;
-        String hintBase = launchIntent != null ? launchIntent.getStringExtra(EXTRA_USERLAND_BASE) : null;
-        int hintUid = launchIntent != null ? launchIntent.getIntExtra(EXTRA_OWNER_UID, -1) : -1;
-        startSession(slot, hintBase, hintUid);
+        startSession(slot, state == null ? hintBase : null);
     }
 
     @Override public void onConfigurationChanged(Configuration newConfig) {
@@ -390,46 +429,79 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         ThemeSheet.show(this, TerminalActivity::restyleAllWindows);
     }
 
+    private static Mode modeFromIntent(Intent intent) {
+        if (intent == null) return Mode.HOST;
+        String explicit = intent.getStringExtra(EXTRA_MODE);
+        if (explicit != null) return Mode.fromKey(explicit);
+        String action = intent.getAction();
+        if (ACTION_SHORTCUT_ARCH.equals(action)) return Mode.ARCH;
+        if (ACTION_SHORTCUT_DEBIAN.equals(action) || intent.getBooleanExtra(EXTRA_DEBIAN, false)) {
+            return Mode.DEBIAN;
+        }
+        return Mode.HOST;
+    }
+
+    static WindowSlot restoreSlot(int id, Mode mode, int taskId) {
+        WindowSlot existing = SLOTS.get(id);
+        if (existing != null && existing.taskId == taskId) {
+            return existing;
+        }
+        if (existing != null || id <= 0 || id == Integer.MAX_VALUE) {
+            id = allocateWindowId();
+        }
+        WindowSlot restored = new WindowSlot(id, mode);
+        restored.taskId = taskId;
+        SLOTS.put(id, restored);
+        if (nextWindowId <= id) nextWindowId = id + 1;
+        return restored;
+    }
+
     private WindowSlot resolveSlot(Bundle state, Intent intent) {
         if (state != null && state.containsKey(STATE_WINDOW_ID)) {
             int savedId = state.getInt(STATE_WINDOW_ID, -1);
-            WindowSlot saved = SLOTS.get(savedId);
-            if (saved != null) return saved;
-            boolean savedDebian = state.getBoolean(STATE_DEBIAN,
-                    intent != null && (intent.getBooleanExtra(EXTRA_DEBIAN, false)
-                            || ACTION_SHORTCUT_DEBIAN.equals(intent.getAction())));
-            WindowSlot recreated = new WindowSlot(savedId, savedDebian);
-            SLOTS.put(savedId, recreated);
-            if (nextWindowId <= savedId) nextWindowId = savedId + 1;
-            return recreated;
+            Mode savedMode;
+            if (state.containsKey(STATE_MODE)) {
+                savedMode = Mode.fromKey(state.getString(STATE_MODE));
+            } else if (state.getBoolean(STATE_DEBIAN, false)) {
+                savedMode = Mode.DEBIAN;
+            } else {
+                savedMode = modeFromIntent(intent);
+            }
+            return restoreSlot(savedId, savedMode, getTaskId());
         }
 
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_SHORTCUT_NEW.equals(action)) {
-            return createSlot(false);
+            return createSlot(Mode.HOST);
         }
         if (ACTION_SHORTCUT_DEBIAN.equals(action)) {
-            return createSlot(true);
+            return createSlot(Mode.DEBIAN);
         }
-        if (intent != null && intent.hasExtra(EXTRA_WINDOW_ID)) {
+        if (ACTION_SHORTCUT_ARCH.equals(action)) {
+            return createSlot(Mode.ARCH);
+        }
+        if (ACTION_NEW_WINDOW.equals(action) && intent != null) {
             int requestedId = intent.getIntExtra(EXTRA_WINDOW_ID, -1);
-            WindowSlot existing = SLOTS.get(requestedId);
-            if (existing != null) return existing;
-            WindowSlot created = new WindowSlot(requestedId, intent.getBooleanExtra(EXTRA_DEBIAN, false));
-            SLOTS.put(requestedId, created);
-            if (nextWindowId <= requestedId) nextWindowId = requestedId + 1;
-            return created;
+            WindowSlot detached = SLOTS.get(requestedId);
+            if (detached != null && detached.shown == null && detached.alive()) {
+                return detached;
+            }
+            return restoreSlot(requestedId, modeFromIntent(intent), getTaskId());
         }
 
-        // Standard launcher tap or OPEN_TERMINAL from Antigravity: reuse existing terminal card if open.
+        for (WindowSlot current : SLOTS.values()) {
+            if (current.taskId == getTaskId()) return current;
+        }
+
+        // Standard launcher tap or OPEN_TERMINAL: reuse existing terminal card if open.
         WindowSlot preferred = findPreferredSlot(-1);
         if (preferred != null && preferred.taskId != getTaskId() && bringToFront(this, preferred)) {
             return null;
         }
-        return createSlot(false);
+        return createSlot(modeFromIntent(intent));
     }
 
-    private void startSession(WindowSlot targetSlot, String hintBase, int hintUid) {
+    private void startSession(WindowSlot targetSlot, String hintBase) {
         targetSlot.starting = true;
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         String pidFile = userland.newSessionPidFile(targetSlot.id);
@@ -438,14 +510,19 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         new Thread(() -> {
             List<String> cmd;
             try {
-                RootUserland.Target target = userland.resolve(hintBase, hintUid);
-                cmd = targetSlot.debian
-                        ? userland.watchedCommand(target, ownerPid, pidFile, "/bin/bash", "-lc", DEBIAN_SHELL_CMD)
-                        : userland.watchedCommand(target, ownerPid, pidFile, "/bin/bash", "-l");
+                if (targetSlot.mode == Mode.DEBIAN) {
+                    cmd = userland.debianShellCommand(hintBase, ownerPid, pidFile);
+                } else if (targetSlot.mode == Mode.ARCH) {
+                    userland.requireRoot();
+                    cmd = userland.archShellCommand(ownerPid, pidFile);
+                } else {
+                    userland.requireRoot();
+                    cmd = userland.hostShellCommand(ownerPid, pidFile);
+                }
             } catch (IOException e) {
                 main.post(() -> {
                     targetSlot.starting = false;
-                    SLOTS.remove(targetSlot.id);
+                    if (!removeWindow(targetSlot)) return;
                     TerminalActivity targetAct = targetSlot.shown;
                     if (targetAct == null || targetAct.isFinishing() || targetAct.isDestroyed()) return;
                     Toast.makeText(targetAct, e.getMessage(), Toast.LENGTH_LONG).show();
@@ -455,9 +532,10 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             }
             main.post(() -> {
                 targetSlot.starting = false;
+                if (SLOTS.get(targetSlot.id) != targetSlot) return;
                 TerminalActivity targetAct = targetSlot.shown;
                 if (targetAct == null || targetAct.isFinishing() || targetAct.isDestroyed()) {
-                    SLOTS.remove(targetSlot.id);
+                    removeWindow(targetSlot);
                     return;
                 }
                 if (targetSlot.session != null && targetSlot.session.isRunning()) {
@@ -476,14 +554,14 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent == null) return;
-        userland.rememberHint(
-                intent.getStringExtra(EXTRA_USERLAND_BASE),
-                intent.getIntExtra(EXTRA_OWNER_UID, -1));
+        userland.rememberHint(intent.getStringExtra(EXTRA_USERLAND_BASE));
         String action = intent.getAction();
         if (ACTION_SHORTCUT_NEW.equals(action)) {
-            openNewWindow(this, false);
+            openNewWindow(this, Mode.HOST);
         } else if (ACTION_SHORTCUT_DEBIAN.equals(action)) {
-            openNewWindow(this, true);
+            openNewWindow(this, Mode.DEBIAN);
+        } else if (ACTION_SHORTCUT_ARCH.equals(action)) {
+            openNewWindow(this, Mode.ARCH);
         }
     }
 
@@ -491,7 +569,8 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         super.onSaveInstanceState(outState);
         if (slot != null) {
             outState.putInt(STATE_WINDOW_ID, slot.id);
-            outState.putBoolean(STATE_DEBIAN, slot.debian);
+            outState.putString(STATE_MODE, slot.mode.key);
+            outState.putBoolean(STATE_DEBIAN, slot.mode == Mode.DEBIAN);
         }
     }
 
@@ -594,28 +673,17 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         if (s == null) return;
         s.updateTerminalSessionClient(AWAY);
         int pid = s.getPid();
-        s.finishIfRunning();
-        boolean hasPidFile = pidFile != null && !pidFile.isEmpty();
-        if (hasPidFile || (pid > 0 && s.isRunning())) {
-            Thread killer = new Thread(() -> {
-                if (hasPidFile) {
-                    RootUserland.suCapture(RootUserland.buildKillByPidFileScript(pidFile), 6);
-                }
-                if (pid > 0 && s.isRunning()) {
-                    String p = String.valueOf(pid);
-                    RootUserland.suCapture(
-                            "kill -1 -" + p + " " + p + " 2>/dev/null; "
-                            + "kill -15 -" + p + " " + p + " 2>/dev/null; "
-                            + "for i in 1 2 3 4 5 6 7 8 9 10; do "
-                            + "  [ -d /proc/" + p + " ] || exit 0; "
-                            + "  sleep 0.1 2>/dev/null || { sleep 1; break; }; "
-                            + "done; "
-                            + "[ -d /proc/" + p + " ] && kill -9 -" + p + " " + p + " 2>/dev/null; "
-                            + "true", 5);
-                }
-            }, "terminal-kill-" + pid);
-            killer.start();
+        if (pid > 1) s.finishIfRunning();
+        if (pidFile != null && !pidFile.isEmpty()) {
+            new Thread(() -> RootUserland.suCapture(RootUserland.buildKillByPidFileScript(pidFile), 6),
+                    "terminal-kill-" + pid).start();
         }
+    }
+
+    static boolean removeWindow(WindowSlot window) {
+        if (!SLOTS.remove(window.id, window)) return false;
+        if (lastActiveWindowId == window.id) lastActiveWindowId = -1;
+        return true;
     }
 
     private void closeCurrentWindow() {
@@ -625,8 +693,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
             slot.session = null;
             slot.pidFile = null;
             slot.shown = null;
-            SLOTS.remove(slot.id);
-            if (lastActiveWindowId == slot.id) lastActiveWindowId = -1;
+            removeWindow(slot);
             terminateSession(s, pf);
         }
         finishAndRemoveTask();
@@ -637,13 +704,15 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         Menu m = menu.getMenu();
         final int ID_NEW = 1;
         final int ID_DEBIAN = 2;
+        final int ID_ARCH = 5;
         final int ID_THEME = 3;
         final int ID_CLOSE = 4;
         final int ID_SWITCH_BASE = 1000;
 
         m.add(0, ID_NEW, 0, "新建终端窗口");
         m.add(0, ID_DEBIAN, 1, "新建 Debian 容器");
-        m.add(0, ID_THEME, 2, "外观与主题");
+        m.add(0, ID_ARCH, 2, "新建 Arch 容器");
+        m.add(0, ID_THEME, 3, "外观与主题");
 
         List<WindowSlot> others = new ArrayList<>();
         pruneDeadSlots();
@@ -659,11 +728,15 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         menu.setOnMenuItemClickListener(item -> {
             int itemId = item.getItemId();
             if (itemId == ID_NEW) {
-                openNewWindow(this, false);
+                openNewWindow(this, Mode.HOST);
                 return true;
             }
             if (itemId == ID_DEBIAN) {
-                openNewWindow(this, true);
+                openNewWindow(this, Mode.DEBIAN);
+                return true;
+            }
+            if (itemId == ID_ARCH) {
+                openNewWindow(this, Mode.ARCH);
                 return true;
             }
             if (itemId == ID_THEME) {
@@ -707,8 +780,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
                 String pf = slot.pidFile;
                 slot.session = null;
                 slot.pidFile = null;
-                SLOTS.remove(slot.id);
-                if (lastActiveWindowId == slot.id) lastActiveWindowId = -1;
+                removeWindow(slot);
                 terminateSession(s, pf);
             }
         }
@@ -856,7 +928,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         applyKeyPill(k, Ui.color(this, R.color.surface2), gap, v, gap, v, Ui.dp(this, 10));
         k.setOnClickListener(v1 -> {
             v1.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-            openNewWindow(this, false);
+            openNewWindow(this, Mode.HOST);
         });
         k.setOnLongClickListener(v1 -> {
             v1.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -1103,8 +1175,7 @@ public final class TerminalActivity extends AppCompatActivity implements Termina
         if (isFinishing() || isDestroyed()) return;
         if (slot != null && slot.session == s) {
             slot.session = null;
-            SLOTS.remove(slot.id);
-            if (lastActiveWindowId == slot.id) lastActiveWindowId = -1;
+            removeWindow(slot);
         }
         finishAndRemoveTask();
     }
